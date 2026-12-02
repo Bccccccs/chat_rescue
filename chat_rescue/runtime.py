@@ -119,6 +119,21 @@ def current_sid():
         kernel.CloseHandle(token)
 
 
+def harden(path):
+    """Restrict an already written file to its owner where a mode is meaningful.
+
+    On Windows ``chmod`` can only toggle the read-only attribute, so asking for
+    0o600 on a freshly created file changes nothing while costing several
+    milliseconds per call: measured at ~4.9 ms, it was the single most expensive
+    operation when packaging tens of thousands of attachments. Real Windows
+    protection comes from the directory ACL (see ``make_private``), not from here,
+    so this is skipped there and the mode is applied on POSIX hosts.
+    """
+    if os.name != 'nt':
+        Path(path).chmod(0o600)
+    return path
+
+
 def make_private(path):
     path = Path(path)
     if os.name != 'nt':

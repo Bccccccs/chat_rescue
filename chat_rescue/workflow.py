@@ -152,6 +152,16 @@ class DirectionMismatch(ValueError):
                          f' (actual={actual}, expected={expected}, wire={wire})')
 
 
+class PackedIdentityConflict(ValueError):
+    """packed_info_data field 1 disagrees with the row's real_sender_id."""
+
+    def __init__(self, packed, expected, wire):
+        self.packed, self.expected, self.wire = packed, expected, wire
+        self.profile, self.local_type = None, None
+        super().__init__('packed sender conflicts with message identity'
+                         f' (packed={packed}, real_sender_id={expected}, wire={wire})')
+
+
 def flip_packed(data, old_sender, new_sender, outgoing, *, source_outgoing=1, target_outgoing=1,
                 old_recipient=None, new_recipient=None):
     if source_outgoing not in (1, 3) or target_outgoing not in (1, 3):
@@ -180,7 +190,7 @@ def flip_packed(data, old_sender, new_sender, outgoing, *, source_outgoing=1, ta
             raise ValueError('truncated packed field')
         if field == 1:
             if wire != 0 or value != old_sender:
-                raise ValueError('packed sender conflicts with message identity')
+                raise PackedIdentityConflict(value, old_sender, wire)
             result.append(varint(tag) + varint(new_sender))
             seen.append(1)
         elif field == 2:
@@ -265,6 +275,8 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
     if exclude_system_messages and profile not in (WINDOWS_STRUCTURED_PROFILE, WINDOWS_PARTICIPANT_PROFILE):
         raise ValueError('单向重建需要配套 Windows structured 取钥回执，请保留原任务')
     excluded_system = {}
+    excluded_identity = {}
+    excluded_server_id = {}
     with connect(root / 'contact/contact.db') as c:
         participants = [dict(r) for r in c.execute('SELECT * FROM contact WHERE username IN (?,?)', (owner, peer))]
         if {r['username'] for r in participants} != {owner, peer}:
@@ -302,7 +314,14 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
                 check_profile_type(row['local_type'], profile, include_voice=include_voice, include_attachments=include_attachments)
                 sid = row['server_id']
                 if not isinstance(sid, int) or sid <= 0:
-                    raise ValueError('a real positive server_id is required; no ID is fabricated')
+                    # Local rows that never received a server ID cannot be addressed in
+                    # the rebuilt conversation. Only the single-conversation rebuild mode
+                    # defers them; every other mode still refuses and fabricates nothing.
+                    if not exclude_system_messages:
+                        raise ValueError('a real positive server_id is required; no ID is fabricated')
+                    kind = str(row['local_type'])
+                    excluded_server_id[kind] = excluded_server_id.get(kind, 0) + 1
+                    continue
                 canonical = {k: v for k, v in row.items() if k not in ('local_id', 'real_sender_id')}
                 try:
                     canonical['packed_info_data'] = flip_packed(
@@ -311,6 +330,16 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
                         old_recipient=(participant_ids[rel][peer if sender == owner else owner]
                                        if profile == WINDOWS_PARTICIPANT_PROFILE else None),
                         new_recipient=2 if profile == WINDOWS_PARTICIPANT_PROFILE else None)
+                except PackedIdentityConflict as error:
+                    # Observed on non-text app messages (type 49 subtype 17): the packed
+                    # blob and real_sender_id describe opposite directions, so the sender
+                    # cannot be verified. Never guess a direction for text; defer other
+                    # types and count them by type instead of aborting the conversation.
+                    if row['local_type'] == 1:
+                        raise ValueError(f'{error} (local_type={row["local_type"]}, server_id={sid})') from None
+                    kind = str(row['local_type'])
+                    excluded_identity[kind] = excluded_identity.get(kind, 0) + 1
+                    continue
                 except DirectionMismatch as error:
                     error.profile, error.local_type = profile, row['local_type']
                     raise
@@ -326,8 +355,18 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
     messages.sort(key=lambda m: (m['fields']['sort_seq'], m['fields']['create_time'], m['fields']['server_id']))
     resources = []
     with connect(root / RELS[1]) as c:
+        # message_svr_id has no standalone index (only the composite chat_id one),
+        # so a query per message rescans MessageResourceInfo for every row. Fetch the
+        # required rows once in batches and keep the per-message order below.
+        by_server_id = {}
+        wanted = [m['fields']['server_id'] for m in messages]
+        for start in range(0, len(wanted), 500):
+            batch = wanted[start:start + 500]
+            for row in c.execute('SELECT * FROM MessageResourceInfo WHERE message_svr_id IN ('
+                                 + ','.join('?' for _ in batch) + ') ORDER BY message_id', batch):
+                by_server_id.setdefault(row['message_svr_id'], []).append(row)
         for m in messages:
-            for row in c.execute('SELECT * FROM MessageResourceInfo WHERE message_svr_id=?', (m['fields']['server_id'],)):
+            for row in by_server_id.get(m['fields']['server_id'], ()):
                 if ((include_voice and m['fields']['local_type'] == 34) or
                         (include_attachments and m['fields']['local_type'] in (3,43,(6<<32)|49))):
                     chat = c.execute('SELECT user_name FROM ChatName2Id WHERE rowid=?', (row['chat_id'],)).fetchone()
@@ -380,7 +419,9 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
     private_json(output / 'manifest.json', {'version': payload['version'], 'sha256': digest(output / 'conversation.json'),
                                           'message_count': len(messages)})
     return {'saved': len(messages), 'owner': owner, 'peer': peer,
-            'excluded_system_messages': excluded_system}
+            'excluded_system_messages': excluded_system,
+            'excluded_identity_conflicts': excluded_identity,
+            'excluded_missing_server_id': excluded_server_id}
 
 
 def _mapping(c, table, username, **extras):
