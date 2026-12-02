@@ -37,7 +37,7 @@ Chat Rescue 面向这样的情况：**你误删了和某个人的一段微信单
 - **不再整段会话失败**：非文本消息的收发方向冲突、缺失 `server_id`、单文件超 256 MiB，改为按类型跳过并计数；文本方向错误与身份冲突仍然停止。
 - **容量放宽**：单个附件 bundle 上限从 2 GiB 提高到 8 GiB，单文件仍保持 256 MiB。
 
-**原理与实测数据：[媒体打包性能与兼容性技术报告](docs/windows-media-recovery-report.md)。跳过原因与调优：[解决方案与运维手册](docs/windows-media-recovery-solutions.md)。**
+**按问题顺序的完整记录：[Windows 媒体恢复：问题修复记录](docs/windows-media-recovery-report.md)。跳过提示怎么处理：[遇到这些提示怎么办](docs/windows-media-recovery-solutions.md)。**
 
 ## 0.6.0 重点改进：更容易选账号、看清结果和继续任务
 

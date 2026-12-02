@@ -9,7 +9,7 @@
 - `packed_info_data` 与 `real_sender_id` 方向冲突改为专用异常：文本仍硬失败，其他类型按 `local_type` 计数跳过；缺失 `server_id` 的本地消息在单会话重建模式下计数跳过，编号不伪造。
 - 文件附件超过 256 MiB 从「元数据损坏」中分离，抛 `source-file-oversized` 并计入跳过；bundle 总量上限 2 GiB → 8 GiB。
 - `MessageResourceInfo` 改为每 500 条批量查询并在内存分组；媒体目录改为一次性 `directory_listing` 缓存。抽样 60 组与逐条查询一致，1,165 个目录 / 58,883 个文件与 glob 结果零差异。
-- 相关单测 98 项通过（33 项因缺少真实库跳过）。原理与数据见[技术报告](docs/windows-media-recovery-report.md)，跳过原因与调优见[解决方案手册](docs/windows-media-recovery-solutions.md)。
+- 相关单测 98 项通过（33 项因缺少真实库跳过）。按问题顺序的完整记录见[问题修复记录](docs/windows-media-recovery-report.md)，跳过提示处理见[遇到这些提示怎么办](docs/windows-media-recovery-solutions.md)。
 
 ## 0.6.0 · 2026-11-09 · Windows 账号与媒体整合实验版
 
