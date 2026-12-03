@@ -12,7 +12,7 @@ from .shards import database_rels, message_rels, mutable_rels
 from .schema_checks import replacement_schema_check
 from .routing import routing_inventory, routed_restore, CAPABILITY as ROUTING_CAPABILITY
 from .voice import single_media
-from .media import format_for, check_voice_layout
+from .media import format_for, check_voice_layout, voice_table_guard
 
 MODE = 'replace-a-from-b'
 
@@ -91,8 +91,7 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
             for rel in single_media(output/(slot+'-plain')):
                 with connect(output/(slot+'-plain')/rel) as c:
                     schema(c)
-                    tables={row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-                    if tables!={'VoiceInfo','Name2Id'}:raise ValueError('Windows 语音库存在未适配表，拒绝猜测关联')
+                    voice_table_guard(c)
                     layouts.append([table_shape(c,name) for name in ('VoiceInfo','Name2Id')])
         if any(layout != layouts[0] for layout in layouts[1:]):raise ValueError('A/B Windows 语音库字段或索引不同，未生成候选')
     try:
@@ -119,9 +118,10 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
         target_asset_root=Path(a['root']).resolve().parent if include_attachments else None,voice_routing=voice_routing)
     with write_connect(directory / 'recovered-plain/session/session.db') as c:
         c.execute('UPDATE SessionTable SET draft=? WHERE username=?', (draft, b['owner']))
-        if source['excluded_system_messages']:
+        if source['excluded_system_messages'] or source['excluded_identity_conflicts']:
             c.execute("UPDATE SessionTable SET summary='' WHERE username=?", (b['owner'],))
-    result.update(mode=MODE, removed=removed, excluded_system_messages=source['excluded_system_messages'])
+    result.update(mode=MODE, removed=removed, excluded_system_messages=source['excluded_system_messages'],
+                  excluded_identity_conflicts=source['excluded_identity_conflicts'])
     if include_voice:
         media_targets=single_media(output/'A-plain')
         result['voice_shard_routing'] = {

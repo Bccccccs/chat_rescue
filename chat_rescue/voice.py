@@ -16,6 +16,8 @@ HEADER = b'\x02#!SILK_V3'
 VOICE_COLUMNS = [('chat_name_id', 'INTEGER'), ('create_time', 'INTEGER'),
                  ('local_id', 'INTEGER'), ('svr_id', 'INTEGER'),
                  ('voice_data', 'BLOB'), ('data_index', 'TEXT')]
+# Delivery states observed on Windows 4.2 voice rows in a real conversation.
+WINDOWS_VOICE_STATUS = frozenset({0, 2, 3, 4, 5})
 
 
 class MissingVoiceDatabase(ValueError):
@@ -138,8 +140,14 @@ def schema(c):
         raise ValueError('语音媒体库存在未适配触发器')
 
 
-def message_state(row):
-    if (row['status'] != 3 or row['upload_status'] != 0
+def message_state(row, extended=False):
+    # Windows 4.2 records a delivery state per message and voice rows reuse the
+    # same enum as text rows in the same conversation (observed 0/2/3/4). The
+    # Mac-era whitelist only ever saw 3, so it is widened for the Windows
+    # profiles only; any other value still stops the run instead of being
+    # transplanted into the target as an unknown playback state.
+    status = WINDOWS_VOICE_STATUS if extended else frozenset({3})
+    if (row['status'] not in status or row['upload_status'] != 0
             or row['download_status'] not in (0, 1, 4, 5)):
         raise ValueError('语音状态尚未适配；保留原件，不能套用文本状态')
 
@@ -177,7 +185,12 @@ def lookup(c, chat, sid, local_id, created, *, check_audio=True):
 
 def collect(root, peer, messages, output, allow_missing=False, *, extended=False):
     from .workflow import connect
+    from .runtime import harden
     entries, total = [], 0
+    # Every audio file lands in the same directory, so it is created once instead
+    # of repeating a failing mkdir for each of the thousands of voice messages.
+    voice_dir = Path(output) / 'voice'
+    voice_dir.mkdir(mode=0o700, exist_ok=True)
     with ExitStack() as stack:
         connections = {rel: stack.enter_context(connect(Path(root)/rel)) for rel in single_media(root)}
         for c in connections.values():
@@ -186,7 +199,7 @@ def collect(root, peer, messages, output, allow_missing=False, *, extended=False
             row = m['fields']
             if row['local_type'] != 34:
                 continue
-            message_state(row)
+            message_state(row, extended)
             _, found = locate(connections, peer, row, row['local_id'],check_audio=not extended)
             audio = found['voice_data'] if found else None
             entry = {'server_id': row['server_id'], 'local_id': row['local_id'],
@@ -208,10 +221,9 @@ def collect(root, peer, messages, output, allow_missing=False, *, extended=False
                 extension = audio_format(audio) if extended and platform.system() == 'Windows' else 'silk'
                 path = 'voice/' + str(len(entries) + 1).zfill(6) + '.' + extension
                 p = Path(output) / path
-                p.parent.mkdir(mode=0o700, exist_ok=True)
                 with p.open('xb') as f:
                     f.write(audio)
-                p.chmod(0o600)
+                harden(p)
                 entry['audio'] = {'path': path, 'size': len(audio), 'sha256': audio_check(audio)}
             elif extended:
                 entry['skip_reason']='voice-source-unavailable'
@@ -236,7 +248,7 @@ def read_entries(bundle, data):
         if (entry['local_id'] != row['local_id'] or entry['create_time'] != row['create_time']
                 or entry['data_index'] != '0'):
             raise ValueError('语音清单本地关联冲突')
-        message_state(row)
+        message_state(row, extended)
         descriptor = entry['audio']
         if 'skip_reason' in entry:
             from .media import WINDOWS_SKIP_UNAVAILABLE
@@ -258,8 +270,11 @@ def read_entries(bundle, data):
             total += size
             if total > MAX_TOTAL or path.stat().st_size != size:
                 raise ValueError('语音文件大小校验失败')
+            # Read the measured size plus one byte rather than MAX_AUDIO + 1: the
+            # larger request makes CPython commit a 64 MiB buffer per voice, and
+            # Windows zeroes committed pages, which dominated bulk reads.
             with path.open('rb') as f:
-                audio = f.read(MAX_AUDIO + 1)
+                audio = f.read(size + 1)
             if len(audio) != size or audio_check(audio) != descriptor['sha256']:
                 raise ValueError('语音文件哈希校验失败')
             if not extended and (not audio.startswith(HEADER) or len(audio)<=len(HEADER)):

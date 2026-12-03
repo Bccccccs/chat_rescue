@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import struct
+import threading
 import zlib
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -18,8 +19,19 @@ from zoneinfo import ZoneInfo
 CAPABILITY = 'mac-attachments-v1'
 TYPES = {3, 43, (6 << 32) | 49}
 MAX_FILE = 256 * 1024 * 1024
-MAX_TOTAL = 2 * 1024 * 1024 * 1024
+# Bound on one attachment bundle. A long conversation whose images, video and file
+# attachments all still exist locally can exceed 2 GiB on its own (this one reaches
+# ~3.9 GiB), and refusing the whole conversation because of the total is worse than
+# carrying a larger bundle. Individual files stay capped by MAX_FILE, which is what
+# keeps a single read bounded.
+MAX_TOTAL = 8 * 1024 * 1024 * 1024
 DAT1, DAT2 = b'\x07\x08V1\x08\x07', b'\x07\x08V2\x08\x07'
+# A DAT V1 tail is a plain XOR, so the byte has to be found by trial. The key is
+# constant, so the candidate list is built once instead of per image.
+V1_XOR_KEYS = [(b'cfcd208495d565ef', v) for v in range(256)]
+# Resolving the zone per message would repeat a cached lookup ~11k times inside the
+# worker loop; the media month is always reported in this zone.
+LOCAL_ZONE = ZoneInfo('Asia/Shanghai')
 
 
 def filename(name):
@@ -72,7 +84,18 @@ def file_hash(root, relative):
 
 
 def check_state(root, expected):
-    return {rel:file_hash(root, rel) for rel in expected} == expected
+    """Verify that every recorded hash still matches the file on disk.
+
+    Re-hashing tens of thousands of attachments is the tail cost of packaging, and
+    every file is independent, so a large set is spread over the same worker pool
+    the rest of the run uses. The comparison is on the whole dictionary, so the
+    order results arrive in cannot affect the outcome.
+    """
+    if len(expected) < 512:
+        return {rel:file_hash(root, rel) for rel in expected} == expected
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=worker_count()) as pool:
+        return dict(zip(expected, pool.map(lambda rel: file_hash(root, rel), expected))) == expected
 
 
 def read_file(root, relative):
@@ -80,15 +103,27 @@ def read_file(root, relative):
     if not p.is_file() or p.stat().st_size==0:
         from .media_containers import MediaEvidenceError
         raise MediaEvidenceError('source-file-missing','媒体文件不存在或尚无本地内容')
-    if p.stat().st_size > MAX_FILE:
+    size = p.stat().st_size
+    if size > MAX_FILE:
         raise ValueError('附件缺失、为空或超过单文件256MiB限制')
     from .workflow import digest
-    before = digest(p)
+    # Read exactly the measured size plus one byte to detect growth. Asking for
+    # MAX_FILE + 1 made CPython commit a 256 MiB buffer per file, and Windows
+    # zeroes committed pages, so that single read() dominated the whole run.
     with p.open('rb') as f:
-        raw = f.read(MAX_FILE + 1)
-    if len(raw) > MAX_FILE or hashlib.sha256(raw).hexdigest() != before or digest(p) != before:
+        raw = f.read(size + 1)
+    if len(raw) != size:
         raise ValueError('读取附件期间文件改变')
-    return raw, before
+    h = hashlib.sha256(raw).hexdigest()
+    # One digest after the read is the evidence that matters: it proves the bytes
+    # about to be packaged are exactly the bytes on disk. A second digest taken
+    # *before* the read only narrowed the race window by the duration of the read
+    # while costing another full pass over every attachment, so it is dropped;
+    # check_state() still re-verifies every recorded hash before anything is
+    # applied to an account.
+    if digest(p) != h:
+        raise ValueError('读取附件期间文件改变')
+    return raw, h
 
 
 def aes(data, key, encrypt):
@@ -216,19 +251,45 @@ def encode_dat(raw, header, key, xor):
 class Images:
     def __init__(self, root, owner):
         self.root=Path(root);self.owner=owner;self.dependencies={};self._verified=None;self._v1=None;self._xor=None
+        self._codes=None;self._lock=threading.Lock()
+
+    def app_roots(self):
+        """Where the client keeps key_*.statistic metadata, most specific first.
+
+        A default install keeps app_data beside xwechat_files, but a client whose
+        chat storage was moved to another drive keeps app_data under
+        %APPDATA%\\Tencent\\xwechat. Both are only *sources of candidate* codes:
+        a candidate is accepted only when it decrypts a file into exactly one
+        verified image container, so an extra root cannot weaken the check.
+        """
+        roots=[self.root.parent.parent/'app_data']
+        if os.name=='nt' and os.environ.get('APPDATA'):
+            roots.append(Path(os.environ['APPDATA'])/'Tencent/xwechat')
+        return [p for p in dict.fromkeys(roots) if p.is_dir()]
 
     def candidates(self):
-        app_data=self.root.parent.parent/'app_data'
         codes=set()
-        for sub in ('net/kvcomm','ilink/kvcomm'):
-            folder=app_data/sub
-            if folder.is_symlink():raise ValueError('图片密钥元数据目录不能使用符号链接')
-            for p in folder.glob('key_*_*.statistic'):
-                match=re.fullmatch(r'key_([0-9]+)_.*\.statistic',p.name)
-                if match and not p.is_symlink():codes.add(int(match[1]))
+        for app_data in self.app_roots():
+            for sub in ('net/kvcomm','ilink/kvcomm'):
+                folder=app_data/sub
+                if folder.is_symlink():raise ValueError('图片密钥元数据目录不能使用符号链接')
+                for p in folder.glob('key_*_*.statistic'):
+                    match=re.fullmatch(r'key_([0-9]+)_.*\.statistic',p.name)
+                    if match and not p.is_symlink():codes.add(int(match[1]))
         for code in sorted(codes):
             for own in dict.fromkeys((self.owner,self.root.name)):
                 yield hashlib.md5((str(code)+own).encode()).hexdigest()[:16].encode(),code&255
+
+    def candidate_keys(self):
+        """The candidate list is derived from metadata files that never change
+        while a run is in progress, and it is consulted once per image. Building
+        it per image would glob the same directory ~15k times, so it is built once
+        and shared by the decode threads behind a lock.
+        """
+        with self._lock:
+            if self._codes is None:
+                self._codes=list(self.candidates())
+            return self._codes
 
     def decode(self, raw):
         if raw[:6] in (DAT1,DAT2):
@@ -237,7 +298,7 @@ class Images:
             if a==0 and x==0:
                 body=raw[15:];image_format(body)
                 return body,{'format':'dat-v1' if raw[:6]==DAT1 else 'dat-v2','header':raw[:15].hex()}
-            candidates=list(self.candidates()) if raw[:6]==DAT2 else [(b'cfcd208495d565ef',v) for v in range(256) if x] or [(b'cfcd208495d565ef',0)]
+            candidates=self.candidate_keys() if raw[:6]==DAT2 else (V1_XOR_KEYS if x else V1_XOR_KEYS[:1])
             if not candidates:
                 raise MediaEvidenceError('image-key-metadata-missing','本账号缺少图片 DAT V2 密钥元数据；不能用数据库密钥代替图片密钥')
             matches={};unsupported=set()
@@ -291,7 +352,7 @@ class Images:
 
     def verified_key(self):
         if self._verified:return self._verified
-        keys=list(self.candidates())
+        keys=self.candidate_keys()
         from .media_containers import MediaEvidenceError
         if not keys:raise MediaEvidenceError('image-target-evidence-missing','目标账号缺少图片DAT V2密钥元数据')
         count=0
@@ -353,7 +414,7 @@ class Images:
 
 
 def month(row):
-    return datetime.fromtimestamp(row['create_time'],ZoneInfo('Asia/Shanghai')).strftime('%Y-%m')
+    return datetime.fromtimestamp(row['create_time'],LOCAL_ZONE).strftime('%Y-%m')
 
 
 def destination(kind, peer, mon, name):
@@ -386,35 +447,106 @@ def xml_file(row):
     try:size=int(doc.findtext('.//appattach/totallen') or '0')
     except ValueError:raise ValueError('文件附件长度无效') from None
     md5=(doc.findtext('.//appattach/md5') or doc.findtext('.//md5') or '').lower()
-    if not 0<size<=MAX_FILE or not re.fullmatch('[0-9a-f]{32}',md5):
+    if not 0<size or not re.fullmatch('[0-9a-f]{32}',md5):
         raise ValueError('文件附件缺少大小或MD5，不能只凭名字猜测')
+    if size>MAX_FILE:
+        # A real attachment that simply exceeds the per-file bound. It cannot be
+        # packaged under this version's limits, so it is reported as unavailable
+        # and counted rather than being mistaken for a corrupt message or allowed
+        # to abandon every other attachment in the conversation.
+        from .media_containers import MediaEvidenceError
+        raise MediaEvidenceError('source-file-oversized','文件附件超过单文件256MiB限制')
     return name,size,md5
 
 
-def resources_for(root, peer, message):
+def resource_index(root, peer):
+    """Group every resource row of one peer in a single pass.
+
+    ``MessageResourceInfo`` has no standalone index on message_svr_id (only the
+    composite ``chat_id`` one), so a lookup per message scans all ~42k rows:
+    15k media messages cost hundreds of millions of row visits. The whole
+    conversation is grouped once here instead, details included.
+    """
     from .workflow import connect
-    row=message['fields'];resources=[]
+    groups={};details={};wanted=[]
     with connect(Path(root)/'message/message_resource.db') as c:
-        rows=c.execute('SELECT i.*,ch.user_name AS chat_user,s.user_name AS sender_user FROM MessageResourceInfo i LEFT JOIN ChatName2Id ch ON ch.rowid=i.chat_id LEFT JOIN SenderName2Id s ON s.rowid=i.sender_id WHERE i.message_svr_id=?',(row['server_id'],)).fetchall()
+        rows=c.execute('SELECT i.*,ch.user_name AS chat_user,s.user_name AS sender_user '
+                       'FROM MessageResourceInfo i LEFT JOIN ChatName2Id ch ON ch.rowid=i.chat_id '
+                       'LEFT JOIN SenderName2Id s ON s.rowid=i.sender_id WHERE ch.user_name=?',(peer,)).fetchall()
         for raw in rows:
-            info=dict(raw)
-            if info.pop('chat_user')!=peer or info.pop('sender_user')!=message['sender']:
-                continue
-            if info['message_local_id']!=row['local_id'] or info['message_create_time']!=row['create_time'] or info['message_local_type']!=row['local_type']:
-                raise ValueError('附件资源本地关联冲突')
-            resources.append({'info':info,'details':[dict(d) for d in c.execute('SELECT * FROM MessageResourceDetail WHERE message_id=? ORDER BY resource_id',(info['message_id'],))]})
+            info=dict(raw);chat=info.pop('chat_user');sender=info.pop('sender_user')
+            if chat!=peer:continue
+            groups.setdefault((info['message_svr_id'],sender),[]).append(info)
+            wanted.append(info['message_id'])
+        for start in range(0,len(wanted),500):
+            batch=wanted[start:start+500]
+            for row in c.execute('SELECT * FROM MessageResourceDetail WHERE message_id IN ('
+                                 +','.join('?' for _ in batch)+') ORDER BY message_id,resource_id',batch):
+                details.setdefault(row['message_id'],[]).append(dict(row))
+    for infos in groups.values():
+        for info in infos:info['_details']=details.get(info['message_id'],[])
+    return groups
+
+
+def resources_for(root, peer, message, index=None):
+    from .workflow import connect
+    row=message['fields']
+    if index is None:
+        found=[]
+        with connect(Path(root)/'message/message_resource.db') as c:
+            rows=c.execute('SELECT i.*,ch.user_name AS chat_user,s.user_name AS sender_user FROM MessageResourceInfo i LEFT JOIN ChatName2Id ch ON ch.rowid=i.chat_id LEFT JOIN SenderName2Id s ON s.rowid=i.sender_id WHERE i.message_svr_id=?',(row['server_id'],)).fetchall()
+            for raw in rows:
+                info=dict(raw)
+                if info.pop('chat_user')!=peer or info.pop('sender_user')!=message['sender']:
+                    continue
+                info['_details']=[dict(d) for d in c.execute('SELECT * FROM MessageResourceDetail WHERE message_id=? ORDER BY resource_id',(info['message_id'],))]
+                found.append(info)
+    else:
+        found=list(index.get((row['server_id'],message['sender']),()))
+    resources=[]
+    for info in found:
+        if info['message_local_id']!=row['local_id'] or info['message_create_time']!=row['create_time'] or info['message_local_type']!=row['local_type']:
+            raise ValueError('附件资源本地关联冲突')
+        resources.append({'info':{k:v for k,v in info.items() if k!='_details'},'details':info['_details']})
     if len(resources)>1:raise ValueError('附件资源多行，不能猜测选择')
     return resources
 
 
-def locate(root, peer, message, resources):
+def directory_listing(root):
+    """One pass over the media folders ``locate()`` needs, keyed by folder.
+
+    ``locate()`` used to glob a message's folder for every message, re-reading the
+    same ~30k directory entries thousands of times. Names and sizes are cached
+    here; the bytes still come from ``read_file()``, so a stale entry can only
+    cause a mismatch to be reported, never an unverified payload to be packaged.
+    """
+    root=Path(root);result={}
+    for pattern in ('msg/attach/*/*/Img','msg/video/*','msg/file/*'):
+        for folder in root.glob(pattern):
+            if not folder.is_dir():continue
+            items=[]
+            for p in folder.iterdir():
+                try:
+                    if p.is_file():items.append((p.name,p.stat().st_size))
+                except OSError:continue
+            result[folder]=sorted(items)
+    return result
+
+
+def locate(root, peer, message, resources, listing=None):
+    from .media_containers import MediaEvidenceError
     row=message['fields'];kind=row['local_type'];mon=month(row)
     if kind not in (3,43):
         name,size,md5=xml_file(row);relative=destination(kind,peer,mon,name)
         p=path_at(root,relative)
         if not p.is_file():return []
         raw,h=read_file(root,relative)
-        if len(raw)!=size or hashlib.md5(raw).hexdigest()!=md5:raise ValueError('文件附件内容MD5或大小不符')
+        # A local copy that no longer matches the recorded size/MD5 (re-download,
+        # same-name overwrite, truncated save) cannot be transplanted as that
+        # attachment. Report it as unverifiable so the caller skips this one file
+        # instead of abandoning the whole conversation.
+        if len(raw)!=size or hashlib.md5(raw).hexdigest()!=md5:
+            raise MediaEvidenceError('source-file-mismatch','文件附件本地内容与消息MD5或大小不符')
         return [(relative,raw,h,None)]
     if not resources:
         from .media_containers import MediaEvidenceError
@@ -429,11 +561,22 @@ def locate(root, peer, message, resources):
         if detail['data_index']!='0':raise ValueError('附件data_index尚未适配')
         if detail['status']!=1 or not detail['size']:continue
         matches=[]
-        for p in sorted(folder.glob(token+'*')):
-            if p.is_file() and p.stat().st_size==detail['size']:
-                relative=p.relative_to(root).as_posix();destination(kind,peer,mon,p.name)
+        if listing is None:
+            entries=[(p.name,p.stat().st_size,p) for p in folder.glob(token+'*') if p.is_file()]
+        else:
+            entries=[(name,size,folder/name) for name,size in listing.get(folder,()) if name.startswith(token)]
+        for name,size,p in sorted(entries,key=lambda item:item[2]):
+            if size==detail['size']:
+                relative=p.relative_to(root).as_posix();destination(kind,peer,mon,name)
                 raw,h=read_file(root,relative);matches.append((relative,raw,h,detail['type']))
-        if len(matches)>1:raise ValueError('附件资源大小匹配多义，不能猜测文件')
+        if len(matches)>1:
+            # WeChat keeps a byte-identical HD copy (<token>_h.dat) beside some
+            # images, so one recorded size can match two files. Collapsing byte
+            # -identical duplicates is not a guess; different payloads still stop
+            # the run, because then the recorded size no longer identifies one file.
+            if len({item[2] for item in matches})!=1:
+                raise ValueError('附件资源大小匹配多义，不能猜测文件')
+            matches=[min(matches,key=lambda item:(len(item[0]),item[0]))]
         if not matches:return []  # Declared downloaded resources must actually exist.
         found[matches[0][0]]=matches[0]
     return list(found.values())
@@ -450,83 +593,165 @@ def primary(kind, files):
 
 
 def check_video(raw, name):
+    """Positively verify one video resource; anything unverifiable is a skip.
+
+    A structurally damaged or partially downloaded container cannot be
+    re-encrypted faithfully, so it must be reported as an unsupported format and
+    counted, never allowed to abandon the whole conversation.
+    """
     import platform
     from .media_containers import VIDEO_SUFFIXES, video_format, UnsupportedMediaFormat
     suffix = PurePosixPath(name).suffix.lower()
     if platform.system() == 'Windows':
         if suffix in VIDEO_SUFFIXES:
-            detected = video_format(raw)
+            try:
+                detected = video_format(raw)
+            except UnsupportedMediaFormat:
+                raise
+            except ValueError as error:
+                raise UnsupportedMediaFormat('视频容器不完整或尚未适配：'+str(error)) from None
             expected = {'.mp4':'mp4', '.m4v':'mp4', '.mov':'mov', '.avi':'avi',
                         '.mkv':'mkv', '.webm':'webm', '.3gp':'3gp', '.3g2':'3g2'}[suffix]
             if detected != expected:
                 raise UnsupportedMediaFormat('视频扩展名与容器不符')
         elif suffix in ('.jpg','.jpeg','.png','.webp'):
-            image_format(raw)
+            try:
+                image_format(raw)
+            except UnsupportedMediaFormat:
+                raise
+            except ValueError as error:
+                raise UnsupportedMediaFormat('视频附属图片不完整或尚未适配：'+str(error)) from None
         else:
             raise UnsupportedMediaFormat('视频资源附属文件格式未适配')
     elif suffix == '.mp4' and (len(raw)<16 or raw[4:8]!=b'ftyp'):
         raise ValueError('视频容器未适配')
 
 
+CHUNK = 128
+
+
+def worker_count():
+    """Threads for the decode stage.
+
+    The AES work happens inside the bundled SQLCipher C library through ctypes, so
+    the GIL is released and threads give real parallelism. The cap keeps peak
+    memory bounded (one chunk of payloads is in flight at a time) and leaves the
+    single writer thread enough room to keep up.
+    """
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def media_job(context, plain, asset_root, peer, message, index, listing, skip_unsupported):
+    """Resolve, verify and decode one media message, end to end.
+
+    Returns ``(entry, stage, files, decoded, error)``. Everything that depends only
+    on this one message is decided here so the caller only has to apply the skip
+    policy in message order. ``stage`` says which stage produced ``error``, because
+    an unverifiable local file and an unsupported container are skipped for
+    different reasons and only the latter is limited to images and video.
+    """
+    from .media_containers import UnsupportedMediaFormat, MediaEvidenceError
+    row = message['fields']; kind = row['local_type']
+    entry = {'server_id': row['server_id'], 'kind': kind, 'month': month(row), 'files': []}
+    try:
+        resources = resources_for(plain, peer, message, index)
+        files = locate(Path(asset_root), peer, message, resources, listing)
+    except MediaEvidenceError as error:
+        return entry, 'locate', None, None, error
+    if not primary(kind, files):
+        if (skip_unsupported and kind == 43 and files
+                and any(PurePosixPath(f[0]).suffix.lower() not in ('.jpg','.jpeg','.png','.webp') for f in files)):
+            return entry, 'unsupported', files, None, None
+        return entry, 'missing', files, None, None
+    try:
+        decoded = []
+        for relative, raw, h, resource_type in files:
+            body, encoding = context.decode(raw) if kind == 3 else (raw, {'format': 'plain'})
+            if kind == 43:
+                check_video(raw, relative)
+            # Only the stored length is needed later, so the encoded bytes are not
+            # kept alive once the plaintext body has been produced.
+            decoded.append((relative, len(raw), h, resource_type, body, encoding))
+        return entry, 'decoded', files, decoded, None
+    except (UnsupportedMediaFormat, MediaEvidenceError) as error:
+        return entry, 'decode', files, None, error
+
+
 def collect(plain, asset_root, owner, peer, messages, output, allow_missing=False, *, skip_unsupported=False,skip_unavailable=False,skip_unsupported_state=False):
-    from .workflow import digest
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
     if Path(output).resolve().is_relative_to(Path(asset_root).resolve()):
         raise ValueError('附件bundle必须位于微信账号目录之外')
-    context=Images(asset_root,owner);entries=[];originals={};total=0
+    from .media_containers import UnsupportedMediaFormat
+    context=Images(asset_root,owner);entries=[];originals={};total=0;written=0
+    # The resource rows and the media directory are read once for the whole
+    # conversation rather than once per message; a per-message lookup is otherwise
+    # a full scan of MessageResourceInfo, which has no usable index for it.
+    index=resource_index(plain,peer)
+    listing=directory_listing(asset_root)
+    # Every entry is created up front in message order, so the emitted list order
+    # never depends on how the work below happens to be scheduled.
+    pending=[]
     for message in messages:
         row=message['fields'];kind=row['local_type']
         if kind not in TYPES:continue
         entry={'server_id':row['server_id'],'kind':kind,'month':month(row),'files':[]}
+        entries.append(entry)
         if row['status']!=3 or row['upload_status']!=0:
             if not skip_unsupported_state:raise ValueError('附件消息状态尚未适配')
-            entry['skip_reason']='source-state-unsupported';entries.append(entry);continue
-        from .media_containers import UnsupportedMediaFormat, MediaEvidenceError
-        try:
-            resources=resources_for(plain,peer,message)
-            files=locate(Path(asset_root),peer,message,resources)
-        except MediaEvidenceError as error:
-            if not skip_unavailable:raise
-            entry['skip_reason']=error.reason;entries.append(entry);continue
-        if (skip_unsupported and kind==43 and files and not primary(kind,files)
-                and any(PurePosixPath(f[0]).suffix.lower() not in ('.jpg','.jpeg','.png','.webp') for f in files)):
-            entry['skip_reason']='unsupported-format'
-            originals.update({relative:h for relative,raw,h,t in files})
-            entries.append(entry);continue
-        if not primary(kind,files):
-            if skip_unavailable:
-                entry['skip_reason']='source-media-missing'
-                originals.update({relative:h for relative,raw,h,t in files})
-                entries.append(entry);continue
-            if not allow_missing:raise ValueError('图片原内容、视频或文件附件未完整下载；不能只恢复缩略图')
-            files=[]
-        decoded=[]
-        from .media_containers import UnsupportedMediaFormat
-        try:
-            for relative,raw,h,resource_type in files:
-                body,encoding=context.decode(raw) if kind==3 else (raw,{'format':'plain'})
-                if kind==43:check_video(raw, relative)
-                decoded.append((relative,raw,h,resource_type,body,encoding))
-        except UnsupportedMediaFormat:
-            if not skip_unsupported or kind not in (3,43):raise
-            entry['skip_reason']='unsupported-format'
-            originals.update({relative:h for relative,raw,h,t in files})
-            entries.append(entry);continue
-        except MediaEvidenceError as error:
-            if not skip_unavailable:raise
-            entry['skip_reason']=error.reason
-            originals.update({relative:h for relative,raw,h,t in files})
-            entries.append(entry);continue
-        for relative,raw,h,resource_type,body,encoding in decoded:
-            total+=len(body)
-            if total>MAX_TOTAL:raise ValueError('附件bundle超过2GiB限制')
-            name='attachments/'+str(sum(len(e['files']) for e in entries)+len(entry['files'])+1).zfill(6)+'.bin'
-            p=Path(output)/name;p.parent.mkdir(mode=0o700,exist_ok=True)
-            with p.open('xb') as f:f.write(body)
-            p.chmod(0o600)
-            entry['files'].append({'name':PurePosixPath(relative).name,'resource_type':resource_type,
-                'encoding':encoding,'size':len(body),'stored_size':len(raw),'sha256':digest(p),'payload':name})
-            originals[relative]=h
-        entries.append(entry)
+            entry['skip_reason']='source-state-unsupported';continue
+        pending.append((len(entries)-1,message))
+    # The reads, the digests and the AES calls all release the GIL, so this stage is
+    # bound by the disk rather than by Python. Payloads are streamed one bounded
+    # chunk at a time: keeping them for the whole conversation would hold every
+    # attachment's bytes in memory, and writing them here keeps the sequential
+    # attachments/NNNNNN numbering identical to a single-threaded run.
+    job=partial(media_job,context,plain,asset_root,peer,index=index,listing=listing,skip_unsupported=skip_unsupported)
+    # Every payload lands in the same directory, so creating it per file only
+    # repeated a failing mkdir ~15k times.
+    payload_dir=Path(output)/'attachments'
+    payload_dir.mkdir(mode=0o700,exist_ok=True)
+    from .runtime import harden
+    with ThreadPoolExecutor(max_workers=worker_count()) as pool:
+        for start in range(0,len(pending),CHUNK):
+            chunk=pending[start:start+CHUNK]
+            for (slot,_message),(entry,stage,files,decoded,error) in zip(chunk,pool.map(lambda item:job(item[1]),chunk)):
+                entries[slot]=entry
+                kind=entry['kind']
+                if stage=='locate':
+                    if not skip_unavailable:raise error
+                    entry['skip_reason']=error.reason;continue
+                if stage=='unsupported':
+                    entry['skip_reason']='unsupported-format'
+                    originals.update({relative:h for relative,raw,h,t in files});continue
+                if stage=='missing':
+                    if skip_unavailable:
+                        entry['skip_reason']='source-media-missing'
+                        originals.update({relative:h for relative,raw,h,t in files});continue
+                    if not allow_missing:raise ValueError('图片原内容、视频或文件附件未完整下载；不能只恢复缩略图')
+                    continue
+                if stage=='decode':
+                    if isinstance(error,UnsupportedMediaFormat):
+                        if not skip_unsupported or kind not in (3,43):raise error
+                        entry['skip_reason']='unsupported-format'
+                    else:
+                        if not skip_unavailable:raise error
+                        entry['skip_reason']=error.reason
+                    originals.update({relative:h for relative,raw,h,t in files});continue
+                for relative,stored_size,h,resource_type,body,encoding in decoded:
+                    total+=len(body)
+                    if total>MAX_TOTAL:raise ValueError('附件bundle超过%dGiB限制' % (MAX_TOTAL//(1024**3)))
+                    written+=1
+                    name='attachments/'+str(written).zfill(6)+'.bin'
+                    p=Path(output)/name
+                    with p.open('xb') as f:f.write(body)
+                    harden(p)
+                    # The payload was just written from these exact bytes, so hashing
+                    # them is the file hash without a second read.
+                    entry['files'].append({'name':PurePosixPath(relative).name,'resource_type':resource_type,
+                        'encoding':encoding,'size':len(body),'stored_size':stored_size,
+                        'sha256':hashlib.sha256(body).hexdigest(),'payload':name})
+                    originals[relative]=h
     if not check_state(asset_root,originals):raise ValueError('打包期间源附件改变')
     return entries,originals
 
@@ -549,6 +774,7 @@ def read_entries(bundle,data):
             from .media import WINDOWS_SKIP_FORMATS,WINDOWS_SKIP_UNAVAILABLE
             reason=entry['skip_reason']
             unavailable={'source-file-missing','source-resource-missing','source-media-missing',
+                         'source-file-mismatch','source-file-oversized',
                          'image-key-metadata-missing','image-decryption-unverified'}
             valid = state_skip or (reason=='unsupported-format' and entry['kind'] in (3,43)
                      and WINDOWS_SKIP_FORMATS in data.get('capabilities',[])) or (
@@ -567,7 +793,7 @@ def read_entries(bundle,data):
             p=Path(bundle)/payload
             if any(x.is_symlink() for x in (Path(bundle),p.parent,p)) or total>MAX_TOTAL or p.stat().st_size!=size:
                 raise ValueError('附件文件大小、符号链接或总体积无效')
-            with p.open('rb') as f:body=f.read(MAX_FILE+1)
+            with p.open('rb') as f:body=f.read(size+1)
             if len(body)!=size or hashlib.sha256(body).hexdigest()!=item['sha256']:
                 raise ValueError('附件文件哈希校验失败')
             if entry['kind']==3:image_format(body)
@@ -593,10 +819,12 @@ def read_entries(bundle,data):
 
 def prepare(bundle,data,target_plain,target_assets,target_owner,output):
     from .workflow import connect,table_for,digest
+    from .runtime import harden
     from .shards import message_rels
     if Path(output).resolve().is_relative_to(Path(target_assets).resolve()):
         raise ValueError('附件候选必须位于微信账号目录之外')
     entries=read_entries(bundle,data);context=Images(target_assets,target_owner)
+    made=set()
     watched={};candidates={};counts={'image_added':0,'image_repaired':0,'video_added':0,'video_repaired':0,'file_added':0,'file_repaired':0,'attachments_skipped':0,'image_unsupported':0,'video_unsupported':0,
         'image_source_unavailable':0,'video_source_unavailable':0,'file_source_unavailable':0,
         'image_key_unavailable':0,'image_target_unavailable':0,'attachment_state_skipped':0,
@@ -668,13 +896,18 @@ def prepare(bundle,data,target_plain,target_assets,target_owner,output):
             if kind!=3 or data.get('version')!=5 or WINDOWS_SKIP_UNAVAILABLE not in data.get('capabilities',[]):raise
             counts['image_target_unavailable']+=1;counts['attachments_skipped']+=1;continue
         for rel,raw in pending.items():
-            p=Path(output)/'attachment-candidates'/rel;p.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+            p=Path(output)/'attachment-candidates'/rel
+            # Candidate paths repeat across a conversation, so a directory only has
+            # to be created the first time it is seen.
+            if p.parent not in made:
+                p.parent.mkdir(parents=True,exist_ok=True,mode=0o700);made.add(p.parent)
             if rel in candidates:
                 if digest(p)!=hashlib.sha256(raw).hexdigest():raise ValueError('attachment filename collision：同一路径对应不同内容')
             else:
                 with p.open('xb') as f:f.write(raw)
-                p.chmod(0o600)
-                candidates[rel]=digest(p)
+                harden(p)
+                # Just written from these exact bytes, so no second read is needed.
+                candidates[rel]=hashlib.sha256(raw).hexdigest()
             changed=True
         key='image' if kind==3 else 'video' if kind==43 else 'file'
         if changed:counts[key+('_repaired' if existing else '_added')]+=1

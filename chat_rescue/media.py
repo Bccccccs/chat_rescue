@@ -38,6 +38,35 @@ def format_for(profile, voice=False, attachments=False):
             ([VOICE] if voice else []) + ([ATTACHMENTS] if attachments else []))
 
 
+def voice_table_guard(c):
+    """Verify a media DB's table set before it is read or written.
+
+    WeChat 4.2 adds ``TimeStamp(timestamp INTEGER)``: one row, no key, no
+    association to VoiceInfo or Name2Id. It is accepted only in that exact
+    observed shape and is never written here, because voice rows are addressed
+    by svr_id, not by the watermark; touching it could only disturb the
+    client's own sync bookkeeping. Any other extra table stays a hard refusal.
+    """
+    import re
+    tables={row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+    if tables-{'VoiceInfo','Name2Id','TimeStamp'}:
+        raise ValueError('Windows 语音库存在未适配表，拒绝猜测关联')
+    if 'TimeStamp' not in tables:
+        return
+    definition=c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='TimeStamp'").fetchone()[0]
+    if re.search(r'\b(CHECK|COLLATE|GENERATED|REFERENCES|WITHOUT|STRICT|UNIQUE)\b',definition,re.I):
+        raise ValueError('Windows 语音库时间戳表存在未适配约束')
+    if [tuple(row) for row in c.execute('PRAGMA table_info(TimeStamp)')]!=[(0,'timestamp','INTEGER',0,None,0)]:
+        raise ValueError('Windows 语音库时间戳表结构尚未适配')
+    if c.execute('PRAGMA foreign_key_list(TimeStamp)').fetchone():
+        raise ValueError('Windows 语音库时间戳表存在未适配外键')
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type IN ('index','trigger') AND tbl_name='TimeStamp'").fetchone():
+        raise ValueError('Windows 语音库时间戳表存在未适配索引或触发器')
+    rows=c.execute('SELECT timestamp FROM TimeStamp').fetchall()
+    if len(rows)>1 or (rows and (type(rows[0][0]) is not int or rows[0][0]<=0)):
+        raise ValueError('Windows 语音库时间戳行尚未适配')
+
+
 def check_voice_layout(root):
     """Accept one explicit layout; matching two unknown schemas is insufficient."""
     from pathlib import Path
@@ -47,9 +76,7 @@ def check_voice_layout(root):
     for rel in single_media(root):
         with connect(Path(root)/rel) as c:
             schema(c)
-            tables={row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-            if tables!={'VoiceInfo','Name2Id'}:
-                raise ValueError('Windows 语音库存在未适配表，拒绝猜测关联')
+            voice_table_guard(c)
             for table,columns in (('VoiceInfo',VOICE_COLUMNS),('Name2Id',[('user_name','TEXT')])):
                 definition=c.execute('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?',(table,)).fetchone()[0]
                 if re.search(r'\b(CHECK|COLLATE|GENERATED|REFERENCES|WITHOUT|STRICT|UNIQUE)\b',definition,re.I):
