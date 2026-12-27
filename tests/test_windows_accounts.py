@@ -27,6 +27,21 @@ class AccountDiscoveryTests(unittest.TestCase):
                 path=root/rel;path.parent.mkdir(parents=True,exist_ok=True);path.touch()
         self.roots.append(str(root)); return root
 
+    def test_storage_picker_lists_explicit_choices_even_for_one_account(self):
+        first=self.root()
+        self.registry(first,'synthetic_one','示例')
+        with patch.object(backend,'load_key',side_effect=AssertionError('no key reads')):
+            result=backend.dispatch({'action':'browse-accounts','root':str(self.base)})
+            self.assertEqual(list(result),['choices'])
+            self.assertEqual([v['nickname'] for v in result['choices']],['示例'])
+            second=self.root('synthetic_two',False)
+            choices=backend.browse_accounts(first.parent.parent)['choices']
+            self.assertEqual({Path(v['root']) for v in choices},{first,second})
+            self.assertEqual(sum(v['complete'] for v in choices),1)
+            self.assertFalse(any(v['verified'] or 'keys' in v for v in choices))
+            for folder in (first.parent,first,first/'message'):
+                self.assertEqual(Path(backend.browse_accounts(folder)['root']),first)
+
     def registry(self,root,owner,nickname):
         private_json(self.work/'account-material.json',{'synthetic-index':{'root':str(root),'owner':owner,
                      'nickname':nickname,'keys':'must-not-be-opened.json'}})

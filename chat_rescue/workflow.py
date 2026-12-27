@@ -234,7 +234,56 @@ def message_hits(root, server_ids):
     return hits
 
 
-def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_missing_voice=False, include_attachments=False, allow_missing_attachments=False, asset_root=None, exclude_system_messages=False, participant_identity_layout=False):
+def _source_resources(root, peer, messages, include_voice, include_attachments):
+    """Read selected IDs in two passes, even without native resource indexes."""
+    # Keep the immutable export read-only. Temp tables contain only numeric IDs.
+    by_id = {m['fields']['server_id']: m for m in messages}
+    grouped, details = {}, {}
+    with connect(root / RELS[1]) as c:
+        c.execute('PRAGMA temp_store=MEMORY')
+        c.execute('CREATE TEMP TABLE selected_ids(id INTEGER PRIMARY KEY)')
+        c.executemany('INSERT INTO temp.selected_ids VALUES (?)', ((sid,) for sid in by_id))
+        rows = c.execute(
+            'SELECT r.*, ch.user_name, s.user_name FROM MessageResourceInfo r '
+            'LEFT JOIN ChatName2Id ch ON ch.rowid=r.chat_id '
+            'LEFT JOIN SenderName2Id s ON s.rowid=r.sender_id '
+            'WHERE r.message_svr_id IN (SELECT id FROM temp.selected_ids) ORDER BY r.message_id')
+        fields = [d[0] for d in rows.description[:-2]]
+        for row in rows:
+            sid = row['message_svr_id']
+            if type(sid) is not int or sid not in by_id:
+                raise ValueError('资源的消息编号格式不匹配')
+            message = by_id[sid]
+            source = message['fields']
+            kind = source['local_type']
+            chat, sender = row[-2:]
+            if ((include_voice and kind == 34) or (include_attachments and kind in (3, 43, (6 << 32) | 49))):
+                if (chat != peer or sender != message['sender']
+                        or row['message_local_id'] != source['local_id']
+                        or row['message_create_time'] != source['create_time']
+                        or row['message_local_type'] != kind):
+                    what = {3: '图片', 43: '视频', 34: '语音'}.get(kind, '文件')
+                    raise ValueError(f'来源{what}与消息的会话、发送者、时间或编号不一致，已停止预览。'
+                                     '请核对提供记录的账号和聊天是否完整，保留原件。'
+                                     ' (resource source identity collision)')
+            if not chat:
+                raise ValueError('source resource chat identity missing')
+            if chat != peer:
+                continue
+            if sender != message['sender'] or row['message_local_type'] != kind:
+                raise ValueError('source resource sender/type conflicts with message')
+            items = details[row['message_id']] = []
+            grouped.setdefault(sid, []).append({'info': dict(zip(fields, row[:-2])), 'details': items})
+        if details:
+            c.execute('DELETE FROM temp.selected_ids')
+            c.executemany('INSERT INTO temp.selected_ids VALUES (?)', ((mid,) for mid in details))
+            for row in c.execute('SELECT * FROM MessageResourceDetail WHERE message_id IN '
+                                 '(SELECT id FROM temp.selected_ids) ORDER BY resource_id'):
+                details[row['message_id']].append(dict(row))
+    return [resource for sid in by_id for resource in grouped.get(sid, ())], grouped
+
+
+def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_missing_voice=False, include_attachments=False, allow_missing_attachments=False, asset_root=None, exclude_system_messages=False, participant_identity_layout=False, progress=None):
     os.umask(0o077)
     root, output = Path(plain_root), Path(output)
     if owner == peer or '@' in owner or '@' in peer:
@@ -265,6 +314,8 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
     if exclude_system_messages and profile not in (WINDOWS_STRUCTURED_PROFILE, WINDOWS_PARTICIPANT_PROFILE):
         raise ValueError('单向重建需要配套 Windows structured 取钥回执，请保留原任务')
     excluded_system = {}
+    excluded_missing = 0
+    rebuilding = exclude_system_messages and participant_identity_layout and platform.system() == 'Windows'
     with connect(root / 'contact/contact.db') as c:
         participants = [dict(r) for r in c.execute('SELECT * FROM contact WHERE username IN (?,?)', (owner, peer))]
         if {r['username'] for r in participants} != {owner, peer}:
@@ -301,8 +352,6 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
                     raise ValueError('message sender is outside the selected two parties')
                 check_profile_type(row['local_type'], profile, include_voice=include_voice, include_attachments=include_attachments)
                 sid = row['server_id']
-                if not isinstance(sid, int) or sid <= 0:
-                    raise ValueError('a real positive server_id is required; no ID is fabricated')
                 canonical = {k: v for k, v in row.items() if k not in ('local_id', 'real_sender_id')}
                 try:
                     canonical['packed_info_data'] = flip_packed(
@@ -314,6 +363,12 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
                 except DirectionMismatch as error:
                     error.profile, error.local_type = profile, row['local_type']
                     raise
+                if rebuilding and (sid is None or (type(sid) is int and sid == 0)):
+                    # Only after sender and direction validation. Never synthesize IDs.
+                    excluded_missing += 1
+                    continue
+                if type(sid) is not int or sid <= 0:
+                    raise ValueError('a real positive server_id is required; no ID is fabricated')
                 canonical['sender'] = sender
                 if sid in unique:
                     if unique[sid] != canonical:
@@ -322,31 +377,13 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
                 unique[sid] = canonical
                 messages.append({'sender': sender, 'fields': row, 'source_shard': rel})
     if not messages:
+        if excluded_missing:
+            raise ValueError(f'来源有 {excluded_missing} 条消息缺少真实编号，没有可导入的消息。不会用空会话覆盖原记录。')
         raise ValueError('selected conversation has no local messages')
     messages.sort(key=lambda m: (m['fields']['sort_seq'], m['fields']['create_time'], m['fields']['server_id']))
-    resources = []
-    with connect(root / RELS[1]) as c:
-        for m in messages:
-            for row in c.execute('SELECT * FROM MessageResourceInfo WHERE message_svr_id=?', (m['fields']['server_id'],)):
-                if ((include_voice and m['fields']['local_type'] == 34) or
-                        (include_attachments and m['fields']['local_type'] in (3,43,(6<<32)|49))):
-                    chat = c.execute('SELECT user_name FROM ChatName2Id WHERE rowid=?', (row['chat_id'],)).fetchone()
-                    sender = c.execute('SELECT user_name FROM SenderName2Id WHERE rowid=?', (row['sender_id'],)).fetchone()
-                    if (not chat or chat[0] != peer or not sender or sender[0] != m['sender']
-                            or row['message_local_id'] != m['fields']['local_id']
-                            or row['message_create_time'] != m['fields']['create_time']
-                            or row['message_local_type'] != m['fields']['local_type']):
-                        raise ValueError('voice resource source identity collision')
-                chat = c.execute('SELECT user_name FROM ChatName2Id WHERE rowid=?', (row['chat_id'],)).fetchone()
-                if chat is None:
-                    raise ValueError('source resource chat identity missing')
-                if chat[0] != peer:
-                    continue
-                sender = c.execute('SELECT user_name FROM SenderName2Id WHERE rowid=?', (row['sender_id'],)).fetchone()
-                if sender is None or sender[0] != m['sender'] or row['message_local_type'] != m['fields']['local_type']:
-                    raise ValueError('source resource sender/type conflicts with message')
-                resources.append({'info': dict(row), 'details': [dict(x) for x in c.execute(
-                    'SELECT * FROM MessageResourceDetail WHERE message_id=? ORDER BY resource_id', (row['message_id'],))]})
+    if progress:
+        progress('resources')
+    resources, grouped = _source_resources(root, peer, messages, include_voice, include_attachments)
     with connect(root / RELS[2]) as c:
         session = c.execute('SELECT * FROM SessionTable WHERE username=?', (peer,)).fetchone()
         if session is None:
@@ -357,6 +394,8 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
                'messages': messages, 'resources': resources, 'session': dict(session)}
     if profile == WINDOWS_PARTICIPANT_PROFILE:
         payload['participant_ids'] = participant_ids
+    if progress and (include_voice or include_attachments):
+        progress('media')
     if include_voice:
         from .voice import collect, CAPABILITY
         if profile in WINDOWS_PROFILES:
@@ -369,18 +408,26 @@ def save_chat(plain_root, owner, peer, output, *, include_voice=False, allow_mis
         asset_root = att.resolve_root(root, asset_root)
         entries, originals = att.collect(root, asset_root, owner, peer, messages, output, allow_missing_attachments,
                                          skip_unsupported=profile in WINDOWS_PROFILES,skip_unavailable=profile in WINDOWS_PROFILES,
-                                         skip_unsupported_state=profile in WINDOWS_PROFILES)
+                                         skip_unsupported_state=profile in WINDOWS_PROFILES, source_resources=grouped)
         payload.update(version=3, capabilities=payload.get('capabilities', [])+[att.CAPABILITY],
                        attachments=entries, attachment_originals=originals)
     from .media import format_for
     version, capabilities = format_for(profile, include_voice, include_attachments)
+    if version == 5 and any(e.get('skip_reason') == 'file-metadata-unavailable'
+                            for e in payload.get('attachments', [])):
+        from .media import WINDOWS_FILE_METADATA
+        capabilities.append(WINDOWS_FILE_METADATA)
+    if version == 5 and include_attachments and att.payload_size(entries) > att.MAX_TOTAL:
+        from .media import WINDOWS_LARGE_ATTACHMENTS
+        capabilities.append(WINDOWS_LARGE_ATTACHMENTS)
     if include_voice or include_attachments:
         payload.update(version=version, capabilities=capabilities)
     private_json(output / 'conversation.json', pack(payload))
     private_json(output / 'manifest.json', {'version': payload['version'], 'sha256': digest(output / 'conversation.json'),
                                           'message_count': len(messages)})
     return {'saved': len(messages), 'owner': owner, 'peer': peer,
-            'excluded_system_messages': excluded_system}
+            'excluded_system_messages': excluded_system,
+            **({'excluded_missing_server_id': excluded_missing} if rebuilding else {})}
 
 
 def _mapping(c, table, username, **extras):
@@ -493,7 +540,8 @@ def prepare_plain_restore(bundle, target_root, target_owner, output, *, include_
             raise ValueError('旧bundle没有附件本体，请用附件模式重新导出')
         target_asset_root = att.resolve_root(target_root, target_asset_root)
         if data['version'] in (3,5):
-            attachment_plan, attachment_counts = att.prepare(bundle, data, target_root, target_asset_root, target_owner, output)
+            attachment_plan, attachment_counts = att.prepare(bundle, data, target_root, target_asset_root, target_owner, output,
+                                                              hits_by_id=hits_by_id)
         else:
             attachment_plan = {'originals':{}, 'candidates':{}}
     table = table_for(peer)

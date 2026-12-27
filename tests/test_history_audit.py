@@ -102,6 +102,41 @@ class HistoryAuditTests(unittest.TestCase):
         self.assertFalse(result['client_media_playback_checked'])
         self.assertEqual(result['bundle_missing_from_candidate'],{})
 
+    def test_local_only_and_system_rows_do_not_expand_eligible_date_range(self):
+        from chat_rescue.media import windows_capabilities, WINDOWS_FILE_METADATA, WINDOWS_LARGE_ATTACHMENTS
+        from chat_rescue.sync import replacement_capabilities
+        rel='message/message_0.db'
+        with db(self.b/rel) as c:
+            c.executemany('INSERT INTO '+table_for(A)+'(server_id,create_time,local_type) VALUES(?,?,?)',
+                          [(0,1,1),(None,self.late+365*86400,3),(103,1,10000),(104,1,10002)])
+        path=self.b/'export-report.json'
+        export=json.loads(path.read_text(encoding='utf-8'))
+        export['exported'][rel]=digest(self.b/rel)
+        path.write_text(json.dumps(export),encoding='utf-8')
+        path=self.task/'sync-plan.json'
+        manifest=json.loads(path.read_text(encoding='utf-8'))
+        direction={'excluded_missing_server_id':2}
+        for version, prefix in ((4, []), (5, windows_capabilities(False,True)+[
+                WINDOWS_FILE_METADATA, WINDOWS_LARGE_ATTACHMENTS])):
+            with self.subTest(version=version):
+                manifest.update(version=version,directions={'A':direction},
+                                capabilities=prefix+replacement_capabilities(direction))
+                path.write_text(json.dumps(manifest),encoding='utf-8')
+                result,_=audit.audit_task(self.task)
+                self.assertEqual(result['B_source_all']['rows'],6)
+                self.assertEqual(result['B_source_eligible'],result['B_bundle'])
+                self.assertEqual(result['source_eligible_missing_from_bundle'],{})
+                self.assertEqual(result['snapshot_options'].get('include_attachments',False),version==5)
+
+    def test_v5_rejects_mismatched_local_exclusion_capability(self):
+        from chat_rescue.media import windows_capabilities
+        from chat_rescue.sync import replacement_capabilities
+        for declared, reported in ((0,1),(1,0)):
+            caps=windows_capabilities(False,True)+replacement_capabilities({'excluded_missing_server_id':declared})
+            with self.subTest(declared=declared), self.assertRaisesRegex(ValueError,'capabilities'):
+                audit.snapshot_options({'version':5,'capabilities':caps,
+                                        'directions':{'A':{'excluded_missing_server_id':reported}}})
+
     def test_fast_json_reads_only_selected_chat_without_resource_database(self):
         output=Path(self.tmp.name)/'local-json'
         (self.b/'message/message_resource.db').unlink()

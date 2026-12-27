@@ -4,6 +4,7 @@ Never opens documents, launches media viewers, transcodes, or uploads payloads.
 The adapter accepts only positively matched resources and portable DAT layouts.
 """
 import ctypes as C
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ CAPABILITY = 'mac-attachments-v1'
 TYPES = {3, 43, (6 << 32) | 49}
 MAX_FILE = 256 * 1024 * 1024
 MAX_TOTAL = 2 * 1024 * 1024 * 1024
+WINDOWS_MAX_TOTAL = 8 * 1024 * 1024 * 1024
 DAT1, DAT2 = b'\x07\x08V1\x08\x07', b'\x07\x08V2\x08\x07'
 
 
@@ -72,21 +74,34 @@ def file_hash(root, relative):
 
 
 def check_state(root, expected):
-    return {rel:file_hash(root, rel) for rel in expected} == expected
+    if len(expected) < 512:
+        return all(file_hash(root, rel) == h for rel, h in expected.items())
+    # PR #2: parallelize the final pass over large albums, bounding pending work.
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        values = pool.map(partial(file_hash, root), expected, buffersize=8)
+        return all(actual == wanted for actual, wanted in zip(values, expected.values()))
+
+
+def _check_file_limit(size):
+    if size > MAX_FILE:
+        raise ValueError(f'附件超过单文件 {MAX_FILE // (1024 * 1024)} MiB 限制')
 
 
 def read_file(root, relative):
     p = path_at(root, relative)
-    if not p.is_file() or p.stat().st_size==0:
+    size = p.stat().st_size if p.is_file() else 0
+    if not size:
         from .media_containers import MediaEvidenceError
         raise MediaEvidenceError('source-file-missing','媒体文件不存在或尚无本地内容')
-    if p.stat().st_size > MAX_FILE:
-        raise ValueError('附件缺失、为空或超过单文件256MiB限制')
+    _check_file_limit(size)
     from .workflow import digest
     before = digest(p)
     with p.open('rb') as f:
-        raw = f.read(MAX_FILE + 1)
-    if len(raw) > MAX_FILE or hashlib.sha256(raw).hexdigest() != before or digest(p) != before:
+        # Detect growth without reserving MAX_FILE bytes for every small file.
+        raw = f.read(size + 1)
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != before or digest(p) != before:
         raise ValueError('读取附件期间文件改变')
     return raw, before
 
@@ -368,10 +383,14 @@ def destination(kind, peer, mon, name):
     return validate_path(base+name)
 
 
+class UnavailableFileMetadata(ValueError):
+    """No supported file declaration. Never catch path, size or integrity errors."""
+
+
 def xml_file(row):
     value=row['message_content']
     raw=value.encode() if isinstance(value,str) else value
-    if not isinstance(raw,bytes):raise ValueError('附件消息没有可读取的XML')
+    if not isinstance(raw,bytes):raise UnavailableFileMetadata('附件消息没有可读取的XML')
     if raw.startswith(b'\x28\xb5\x2f\xfd'):
         from compression import zstd
         decoder=zstd.ZstdDecompressor()
@@ -379,15 +398,25 @@ def xml_file(row):
         if not decoder.eof or decoder.unused_data:raise ValueError('附件压缩XML过大或帧结构未适配')
     if len(raw)>10*1024*1024 or b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():
         raise ValueError('附件XML过大或含不允许的实体')
-    try:doc=ET.fromstring(raw[raw.index(b'<'):])
-    except (ValueError,ET.ParseError):raise ValueError('附件XML结构未适配') from None
-    if doc.findtext('.//appmsg/type')!='6':raise ValueError('不是受支持的文件附件')
-    name=filename(doc.findtext('.//appmsg/title') or '')
-    try:size=int(doc.findtext('.//appattach/totallen') or '0')
+    try:doc=ET.fromstring(raw[raw.index(b'<'):].rstrip(b'\0'))
+    except (ValueError,ET.ParseError,LookupError):raise UnavailableFileMetadata('附件XML结构未适配') from None
+    apps=list(doc.iter('appmsg'))
+    if not apps:raise UnavailableFileMetadata('未找到文件附件说明')
+    if len(apps)!=1 or len(apps[0].findall('appattach'))>1:
+        raise ValueError('文件附件存在多份说明，无法唯一对应')
+    app=apps[0]
+    if app.findtext('type')!='6':raise ValueError('不是受支持的文件附件')
+    title=app.findtext('title')
+    name=filename(title) if title else None
+    try:size=int(app.findtext('appattach/totallen') or '0')
     except ValueError:raise ValueError('文件附件长度无效') from None
-    md5=(doc.findtext('.//appattach/md5') or doc.findtext('.//md5') or '').lower()
-    if not 0<size<=MAX_FILE or not re.fullmatch('[0-9a-f]{32}',md5):
-        raise ValueError('文件附件缺少大小或MD5，不能只凭名字猜测')
+    md5=(app.findtext('appattach/md5') or app.findtext('md5') or '').lower()
+    _check_file_limit(size)
+    if size<0 or (md5 and not re.fullmatch('[0-9a-f]{32}',md5)):
+        raise ValueError('文件附件长度或MD5无效')
+    if not name:raise UnavailableFileMetadata('文件附件缺少文件名')
+    if not size or not md5:
+        raise UnavailableFileMetadata('文件附件缺少大小或MD5，不能只凭名字猜测')
     return name,size,md5
 
 
@@ -407,7 +436,33 @@ def resources_for(root, peer, message):
     return resources
 
 
-def locate(root, peer, message, resources):
+def _resource_token(resource, windows):
+    tokens = re.findall(rb'(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])',
+                        resource['info']['packed_info'] or b'')
+    unique = {token.lower() if windows else token for token in tokens}
+    if len(unique) != 1:
+        raise ValueError('图片/视频资源名尚未适配')
+    return unique.pop().decode('ascii')
+
+
+def _directory_index(folder):
+    """Cache names only for a few recent months during a single Windows export."""
+    by_token = {}
+    if folder.is_dir():
+        for path in folder.iterdir():
+            token = path.name[:32].lower()
+            if re.fullmatch('[0-9a-f]{32}', token):
+                by_token.setdefault(token, []).append(path)
+    return by_token
+
+
+def _cache_order(path):
+    # Prefer a main file over a thumbnail and a bare token over a variant.
+    # This order is used only when *all* matching contents are byte-identical.
+    return (path.stem.lower().endswith('_t'), len(path.stem), path.name)
+
+
+def locate(root, peer, message, resources, *, directory_index=None, dependencies=None):
     row=message['fields'];kind=row['local_type'];mon=month(row)
     if kind not in (3,43):
         name,size,md5=xml_file(row);relative=destination(kind,peer,mon,name)
@@ -420,27 +475,45 @@ def locate(root, peer, message, resources):
         from .media_containers import MediaEvidenceError
         raise MediaEvidenceError('source-resource-missing','图片/视频缺少本地会话资源关联')
     if len(resources)!=1:raise ValueError('图片/视频会话资源关联冲突')
-    resource=resources[0];hashes=re.findall(rb'(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])',resource['info']['packed_info'] or b'')
-    if len(set(hashes))!=1:raise ValueError('图片/视频资源名尚未适配')
-    token=hashes[0].decode();folder=Path(root)/str(PurePosixPath(destination(kind,peer,mon,token+('.dat' if kind==3 else '.mp4'))).parent)
-    if folder.is_symlink():raise ValueError('附件目录是符号链接')
+    windows = directory_index is not None
+    resource = resources[0]
+    token = _resource_token(resource, windows)
+    relative = destination(kind, peer, mon, token + ('.dat' if kind == 3 else '.mp4'))
+    folder = Path(root) / PurePosixPath(relative).parent
+    if windows:
+        # Validate every parent before listing; recheck paths, sizes and hashes
+        # when reading, even if another message used this directory already.
+        path_at(root, relative)
+        paths = sorted(directory_index(folder).get(token, ()), key=_cache_order)
+        if len({path.name.lower() for path in paths}) != len(paths):
+            raise ValueError('附件存在 Windows 大小写路径冲突')
+    else:
+        if folder.is_symlink():raise ValueError('附件目录是符号链接')
+        paths = sorted(folder.glob(token+'*'))
     found={}
     for detail in resource['details']:
         if detail['data_index']!='0':raise ValueError('附件data_index尚未适配')
         if detail['status']!=1 or not detail['size']:continue
-        matches=[]
-        for p in sorted(folder.glob(token+'*')):
+        match = None
+        for p in paths:
             if p.is_file() and p.stat().st_size==detail['size']:
                 relative=p.relative_to(root).as_posix();destination(kind,peer,mon,p.name)
-                raw,h=read_file(root,relative);matches.append((relative,raw,h,detail['type']))
-        if len(matches)>1:raise ValueError('附件资源大小匹配多义，不能猜测文件')
-        if not matches:return []  # Declared downloaded resources must actually exist.
-        found[matches[0][0]]=matches[0]
+                raw,h=read_file(root,relative)
+                if windows and dependencies.setdefault(relative, h) != h:
+                    raise ValueError('读取附件期间文件改变')
+                if match is None:
+                    match = (relative, raw, h, detail['type'])
+                elif not windows or match[1] != raw:
+                    raise ValueError('附件资源大小匹配多义，不能猜测文件')
+        if match is None:return []  # Declared downloaded resources must actually exist.
+        found[match[0]]=match
     return list(found.values())
 
 
-def primary(kind, files):
-    if kind==3:return any(not PurePosixPath(f[0]).stem.endswith('_t') for f in files)
+def primary(kind, files, *, windows=False):
+    if kind==3:
+        stems = (PurePosixPath(f[0]).stem for f in files)
+        return any(not (stem.lower() if windows else stem).endswith('_t') for stem in stems)
     if kind==43:
         import platform
         from .media_containers import VIDEO_SUFFIXES
@@ -449,30 +522,40 @@ def primary(kind, files):
     return bool(files)
 
 
-def check_video(raw, name):
+_COVER_FORMATS = {'.gif': 'gif', '.bmp': 'bmp', '.heif': 'heif', '.heic': 'heif',
+                  '.avif': 'heif', '.tif': 'tiff', '.tiff': 'tiff', '.jxl': 'jxl'}
+
+
+def check_video(raw, name, *, windows=False):
     import platform
     from .media_containers import VIDEO_SUFFIXES, video_format, UnsupportedMediaFormat
     suffix = PurePosixPath(name).suffix.lower()
     if platform.system() == 'Windows':
         if suffix in VIDEO_SUFFIXES:
-            detected = video_format(raw)
+            detected = video_format(raw, prefer_major=windows)
             expected = {'.mp4':'mp4', '.m4v':'mp4', '.mov':'mov', '.avi':'avi',
                         '.mkv':'mkv', '.webm':'webm', '.3gp':'3gp', '.3g2':'3g2'}[suffix]
             if detected != expected:
                 raise UnsupportedMediaFormat('视频扩展名与容器不符')
         elif suffix in ('.jpg','.jpeg','.png','.webp'):
             image_format(raw)
+        elif windows and suffix in _COVER_FORMATS:
+            if image_format(raw) != _COVER_FORMATS[suffix]:
+                raise UnsupportedMediaFormat('视频封面扩展名与容器不符')
         else:
             raise UnsupportedMediaFormat('视频资源附属文件格式未适配')
     elif suffix == '.mp4' and (len(raw)<16 or raw[4:8]!=b'ftyp'):
         raise ValueError('视频容器未适配')
 
 
-def collect(plain, asset_root, owner, peer, messages, output, allow_missing=False, *, skip_unsupported=False,skip_unavailable=False,skip_unsupported_state=False):
+def collect(plain, asset_root, owner, peer, messages, output, allow_missing=False, *, skip_unsupported=False,skip_unavailable=False,skip_unsupported_state=False, source_resources=None):
     from .workflow import digest
     if Path(output).resolve().is_relative_to(Path(asset_root).resolve()):
         raise ValueError('附件bundle必须位于微信账号目录之外')
     context=Images(asset_root,owner);entries=[];originals={};total=0
+    directory_index = lru_cache(maxsize=4)(_directory_index) if skip_unsupported else None
+    limit = WINDOWS_MAX_TOTAL if skip_unsupported else MAX_TOTAL
+    payload_number = 0
     for message in messages:
         row=message['fields'];kind=row['local_type']
         if kind not in TYPES:continue
@@ -482,17 +565,23 @@ def collect(plain, asset_root, owner, peer, messages, output, allow_missing=Fals
             entry['skip_reason']='source-state-unsupported';entries.append(entry);continue
         from .media_containers import UnsupportedMediaFormat, MediaEvidenceError
         try:
-            resources=resources_for(plain,peer,message)
-            files=locate(Path(asset_root),peer,message,resources)
+            resources=(resources_for(plain,peer,message) if source_resources is None
+                       else source_resources.get(row['server_id'], []))
+            if len(resources)>1:raise ValueError('附件资源多行，不能猜测选择')
+            files=locate(Path(asset_root),peer,message,resources,
+                         directory_index=directory_index, dependencies=originals)
+        except UnavailableFileMetadata:
+            if not skip_unsupported or kind != ((6<<32)|49):raise
+            entry['skip_reason']='file-metadata-unavailable';entries.append(entry);continue
         except MediaEvidenceError as error:
             if not skip_unavailable:raise
             entry['skip_reason']=error.reason;entries.append(entry);continue
         if (skip_unsupported and kind==43 and files and not primary(kind,files)
-                and any(PurePosixPath(f[0]).suffix.lower() not in ('.jpg','.jpeg','.png','.webp') for f in files)):
+                and any(PurePosixPath(f[0]).suffix.lower() not in ('.jpg','.jpeg','.png','.webp',*_COVER_FORMATS) for f in files)):
             entry['skip_reason']='unsupported-format'
             originals.update({relative:h for relative,raw,h,t in files})
             entries.append(entry);continue
-        if not primary(kind,files):
+        if not primary(kind,files,windows=skip_unsupported):
             if skip_unavailable:
                 entry['skip_reason']='source-media-missing'
                 originals.update({relative:h for relative,raw,h,t in files})
@@ -504,7 +593,7 @@ def collect(plain, asset_root, owner, peer, messages, output, allow_missing=Fals
         try:
             for relative,raw,h,resource_type in files:
                 body,encoding=context.decode(raw) if kind==3 else (raw,{'format':'plain'})
-                if kind==43:check_video(raw, relative)
+                if kind==43:check_video(raw, relative, windows=skip_unsupported)
                 decoded.append((relative,raw,h,resource_type,body,encoding))
         except UnsupportedMediaFormat:
             if not skip_unsupported or kind not in (3,43):raise
@@ -518,8 +607,10 @@ def collect(plain, asset_root, owner, peer, messages, output, allow_missing=Fals
             entries.append(entry);continue
         for relative,raw,h,resource_type,body,encoding in decoded:
             total+=len(body)
-            if total>MAX_TOTAL:raise ValueError('附件bundle超过2GiB限制')
-            name='attachments/'+str(sum(len(e['files']) for e in entries)+len(entry['files'])+1).zfill(6)+'.bin'
+            if total > limit:
+                raise ValueError(f'附件包总体积超过 {limit // (1024 ** 3)} GiB 限制')
+            payload_number += 1
+            name = f'attachments/{payload_number:06d}.bin'
             p=Path(output)/name;p.parent.mkdir(mode=0o700,exist_ok=True)
             with p.open('xb') as f:f.write(body)
             p.chmod(0o600)
@@ -531,8 +622,43 @@ def collect(plain, asset_root, owner, peer, messages, output, allow_missing=Fals
     return entries,originals
 
 
-def read_entries(bundle,data):
+def payload_size(entries):
+    return sum(item['size'] for entry in entries for item in entry['files'])
+
+
+def _read_payload(bundle, item):
+    """Validate the exact bytes again whenever a verified entry is reopened."""
+    payload = item['payload']
+    size = item['size']
+    if (not isinstance(payload, str) or not re.fullmatch(r'attachments/[0-9]{6}\.bin', payload)
+            or type(size) is not int or not 0 < size <= MAX_FILE):
+        raise ValueError('附件清单路径或大小无效')
+    path = Path(bundle) / payload
+    if (any(x.is_symlink() or x.is_junction() for x in (Path(bundle), path.parent, path))
+            or not path.is_file() or path.stat().st_size != size):
+        raise ValueError('附件文件大小或符号链接无效')
+    with path.open('rb') as stream:
+        body = stream.read(size + 1)
+    if len(body) != size or hashlib.sha256(body).hexdigest() != item['sha256']:
+        raise ValueError('附件文件哈希校验失败')
+    return body
+
+
+def read_entries(bundle,data, *, keep_payload=True):
+    """Validate every file. Planning keeps only metadata until each message is used."""
+    from .media import WINDOWS_LARGE_ATTACHMENTS, windows_options
     rows={m['fields']['server_id']:m['fields'] for m in data['messages'] if m['fields']['local_type'] in TYPES}
+    windows = data.get('version') == 5
+    limit = MAX_TOTAL
+    if windows and WINDOWS_LARGE_ATTACHMENTS in data.get('capabilities', []):
+        if not windows_options(data)['include_attachments']:
+            raise ValueError('大附件包缺少 Windows 附件能力')
+        limit = WINDOWS_MAX_TOTAL
+    by_server_id = {}
+    for resource in data.get('resources', []):
+        sid = resource['info']['message_svr_id']
+        if sid in rows:
+            by_server_id.setdefault(sid, []).append(resource)
     found={};used=set();total=0
     for entry in data.get('attachments',[]):
         if not isinstance(entry.get('files'),list):raise ValueError('附件文件清单必须为列表')
@@ -554,6 +680,12 @@ def read_entries(bundle,data):
                      and WINDOWS_SKIP_FORMATS in data.get('capabilities',[])) or (
                      reason in unavailable and WINDOWS_SKIP_UNAVAILABLE in data.get('capabilities',[]) and (
                          not reason.startswith('image-') or entry['kind']==3))
+            if reason=='file-metadata-unavailable' and entry['kind']==((6<<32)|49) and not entry['files']:
+                from .media import WINDOWS_FILE_METADATA
+                try:
+                    xml_file(rows[sid])
+                except UnavailableFileMetadata:
+                    valid = WINDOWS_FILE_METADATA in data.get('capabilities',[])
             if (not valid or entry['files'] or data.get('version')!=5):
                 raise ValueError('附件跳过原因或能力无效')
         for item in entry['files']:
@@ -564,44 +696,48 @@ def read_entries(bundle,data):
                     or type(item['stored_size']) is not int or not 0<item['stored_size']<=MAX_FILE):
                 raise ValueError('附件清单路径、大小或重复条目无效')
             used.add(payload);names.add(name);total+=size
-            p=Path(bundle)/payload
-            if any(x.is_symlink() for x in (Path(bundle),p.parent,p)) or total>MAX_TOTAL or p.stat().st_size!=size:
-                raise ValueError('附件文件大小、符号链接或总体积无效')
-            with p.open('rb') as f:body=f.read(MAX_FILE+1)
-            if len(body)!=size or hashlib.sha256(body).hexdigest()!=item['sha256']:
-                raise ValueError('附件文件哈希校验失败')
+            if total > limit:
+                raise ValueError(f'附件包总体积超过 {limit // (1024 ** 3)} GiB 限制')
+            body = _read_payload(bundle, item)
             if entry['kind']==3:image_format(body)
             elif item['encoding']!={'format':'plain'}:raise ValueError('视频/文件不允许图片加密描述')
-            if entry['kind']==43:check_video(body, name)
+            if entry['kind']==43:check_video(body, name, windows=windows)
             if entry['kind'] not in (3,43):
                 title,length,md5=xml_file(rows[sid])
                 if name!=title or size!=length or hashlib.md5(body).hexdigest()!=md5:
                     raise ValueError('文件附件与消息MD5/大小不符')
             else:
-                resources=[r for r in data['resources'] if r['info']['message_svr_id']==sid]
+                resources=by_server_id.get(sid, ())
                 if len(resources)!=1:raise ValueError('附件清单缺少唯一资源')
-                hashes=re.findall(rb'(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])',resources[0]['info']['packed_info'] or b'')
-                if len(set(hashes))!=1 or not name.startswith(hashes[0].decode()):raise ValueError('附件缓存文件名与资源令牌不符')
+                token = _resource_token(resources[0], windows)
+                if not (name.lower() if windows else name).startswith(token):raise ValueError('附件缓存文件名与资源令牌不符')
                 details=[d for d in resources[0]['details'] if d['type']==item['resource_type'] and d['size']==item['stored_size'] and d['status']==1 and d['data_index']=='0']
                 if len(details)!=1:raise ValueError('附件清单尺寸或资源关联不符')
-            files.append((item,body))
-        if files and not primary(entry['kind'],[(i['name'],) for i,b in files]):raise ValueError('附件清单只有缩略图')
+            files.append((item, body if keep_payload else None))
+            del body
+        if files and not primary(entry['kind'],[(i['name'],) for i,b in files],windows=windows):raise ValueError('附件清单只有缩略图')
         found[sid]=(entry,files)
     if set(found)!=set(rows):raise ValueError('附件清单与消息不一一对应')
     return found
 
 
-def prepare(bundle,data,target_plain,target_assets,target_owner,output):
-    from .workflow import connect,table_for,digest
-    from .shards import message_rels
+def prepare(bundle,data,target_plain,target_assets,target_owner,output, *, hits_by_id=None):
+    from .workflow import message_hits, table_for, digest
     if Path(output).resolve().is_relative_to(Path(target_assets).resolve()):
         raise ValueError('附件候选必须位于微信账号目录之外')
-    entries=read_entries(bundle,data);context=Images(target_assets,target_owner)
+    entries=read_entries(bundle,data,keep_payload=False);context=Images(target_assets,target_owner)
+    peer_table = table_for(data['owner'])
+    if hits_by_id is None and entries:
+        hits_by_id = message_hits(target_plain, entries)
+    windows = data.get('version') == 5
+    directory_index = lru_cache(maxsize=4)(_directory_index) if windows else None
     watched={};candidates={};counts={'image_added':0,'image_repaired':0,'video_added':0,'video_repaired':0,'file_added':0,'file_repaired':0,'attachments_skipped':0,'image_unsupported':0,'video_unsupported':0,
         'image_source_unavailable':0,'video_source_unavailable':0,'file_source_unavailable':0,
-        'image_key_unavailable':0,'image_target_unavailable':0,'attachment_state_skipped':0,
+        'image_key_unavailable':0,'image_target_unavailable':0,'attachment_state_skipped':0,'file_metadata_unavailable':0,
         **{kind+'_'+side+'_state_unsupported':0 for kind in ('image','video','file') for side in ('source','target')}}
     state_counts={}
+    if windows:
+        counts['attachments_payload_bytes'] = payload_size(data.get('attachments', []))
     def count_state(kind,side,row):
         name='image' if kind==3 else 'video' if kind==43 else 'file'
         counts[name+'_'+side+'_state_unsupported']+=1;counts['attachment_state_skipped']+=1;counts['attachments_skipped']+=1
@@ -614,6 +750,10 @@ def prepare(bundle,data,target_plain,target_assets,target_owner,output):
         entry,files=entries[sid];peer=data['owner']
         if entry.get('skip_reason')=='source-state-unsupported':
             count_state(kind,'source',row);continue
+        if entry.get('skip_reason')=='file-metadata-unavailable':
+            counts['file_metadata_unavailable']+=1
+            counts['attachments_skipped']+=1
+            continue
         if entry.get('skip_reason')=='unsupported-format':
             counts['image_unsupported' if kind==3 else 'video_unsupported']+=1
             counts['attachments_skipped']+=1
@@ -622,14 +762,12 @@ def prepare(bundle,data,target_plain,target_assets,target_owner,output):
             key='image_key_unavailable' if entry['skip_reason'].startswith('image-') else (
                 ('image' if kind==3 else 'video' if kind==43 else 'file')+'_source_unavailable')
             counts[key]+=1;counts['attachments_skipped']+=1;continue
-        existing=None
-        for rel in message_rels(target_plain):
-            with connect(Path(target_plain)/rel) as c:
-                table=table_for(peer)
-                if c.execute('SELECT 1 FROM sqlite_master WHERE name=?',(table,)).fetchone():
-                    found=c.execute('SELECT * FROM "'+table+'" WHERE server_id=?',(sid,)).fetchall()
-                    if len(found)>1 or (found and existing):raise ValueError('附件消息跨分片匹配多义')
-                    if found:existing=found[0]
+        # The caller has already looked up all selected IDs in every shard.
+        # A matching ID in another conversation is not evidence of this file.
+        found = [hit[2] for hit in hits_by_id.get(sid, ()) if hit[1] == peer_table]
+        if len(found) > 1:
+            raise ValueError('附件消息跨分片匹配多义')
+        existing = found[0] if found else None
         if existing and (existing['status']!=3 or existing['upload_status']!=0):
             from .media import WINDOWS_SKIP_STATES
             if data.get('version')!=5 or WINDOWS_SKIP_STATES not in data.get('capabilities',[]):raise ValueError('目标附件消息状态尚未适配')
@@ -638,8 +776,9 @@ def prepare(bundle,data,target_plain,target_assets,target_owner,output):
             if not existing:raise ValueError('源附件缺失且目标没有完整对应消息')
             target_message={'sender':message['sender'],'fields':dict(existing)}
             target_resources=resources_for(target_plain,peer,target_message)
-            local=locate(Path(target_assets),peer,target_message,target_resources)
-            if not primary(kind,local):raise ValueError('双方附件原内容均缺失，不能生成完整计划')
+            local=locate(Path(target_assets),peer,target_message,target_resources,
+                         directory_index=directory_index, dependencies=watched)
+            if not primary(kind,local,windows=windows):raise ValueError('双方附件原内容均缺失，不能生成完整计划')
             for rel,raw,h,t in local:
                 if kind==3:context.decode(raw)
                 watched[rel]=h
@@ -647,7 +786,8 @@ def prepare(bundle,data,target_plain,target_assets,target_owner,output):
         changed=False;pending={}
         from .media_containers import MediaEvidenceError, UnsupportedMediaFormat
         try:
-            for item,body in files:
+            for item, _ in files:
+                body = _read_payload(bundle, item)
                 rel=destination(kind,peer,entry['month'],item['name']);path=path_at(target_assets,rel)
                 before=file_hash(target_assets,rel);watched[rel]=before
                 if path.exists() and path.stat().st_size:

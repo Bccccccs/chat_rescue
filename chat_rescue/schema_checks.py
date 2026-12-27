@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from .workflow import connect, ident, table_for
 from .shards import message_rels, check_paths, database_rels
@@ -16,9 +17,13 @@ def _compact(sql):
 def _index_signature(index):
     # SQLite column ordinals vary with physical column order. Names, key order,
     # direction, collation, uniqueness and predicates must still be identical.
+    # The two known indexes both require ascending keys in index_xinfo.
+    expression = index['expression']
+    if expression:
+        expression = _compact(re.sub(r'\s+ASC(?=\s*[,\)])', '', expression, flags=re.I))
     return {'unique':index['unique'],'origin':index['origin'],'partial':index['partial'],
             'fields':[tuple(field[1:]) for field in index['fields']],
-            'expression':_compact(index['expression']) if index['expression'] else None}
+            'expression':expression}
 
 
 def _known_metadata_layout(name, shape):
@@ -32,7 +37,7 @@ def _known_metadata_layout(name, shape):
     elif name=='SessionUnreadListTable_1':
         spec={'username_id':('INTEGER',1),'server_id':('INTEGER',2),'local_id':('INTEGER',0),'create_time':('INTEGER',0)}
         constraint=', CONSTRAINT _NameId_ServerId PRIMARY KEY(username_id, server_id)'
-        keys=[(0,'c',('username_id','create_time'),'selected_table(username_id ASC,create_time ASC)'),
+        keys=[(0,'c',('username_id','create_time'),'selected_table(username_id,create_time)'),
               (1,'pk',('username_id','server_id'),None)]
     elif name=='biz_info':
         spec={column:('TEXT',0) for column in ('username','home_url','sync_version','external_info',
@@ -67,13 +72,52 @@ def companion_shapes_match(left,right):
             all(_metadata_shapes_match(name,left[name],right[name]) for name in left))
 
 
-def _aux_match(left,right):
-    """Deletion/history tables can be created lazily by the native client."""
-    if any(shape['triggers'] for shape in (*left.values(),*right.values())):return False
-    if any('MessageGroupTimeInfo' in values and not _known_metadata_layout('MessageGroupTimeInfo',values['MessageGroupTimeInfo'])
-           for values in (left,right)):return False
-    if (set(left)^set(right))-OPTIONAL_MESSAGE_TABLES:return False
-    return all(_metadata_shapes_match(name,left[name],right[name]) for name in set(left)&set(right))
+def _plain_spacing(sql):
+    # Do not rewrite quoted identifiers, literals, operators or comments.
+    if sql and re.fullmatch(r'[A-Za-z0-9_(), ]+', sql):
+        return re.sub(r' *([(),]) *', r'\1', sql)
+    return sql
+
+
+def _aux_issues(left, right):
+    """Use the same anonymous counts for the guard and its explanation."""
+    counts = Counter()
+    for name in sorted(set(left) | set(right)):
+        a, b = left.get(name), right.get(name)
+        present = [shape for shape in (a, b) if shape is not None]
+        if any(shape['triggers'] for shape in present):
+            counts['含触发器'] += 1
+        if name == 'MessageGroupTimeInfo' and not all(_known_metadata_layout(name, shape) for shape in present):
+            counts['可选表布局不支持'] += 1
+        if a is None or b is None:
+            if name not in OPTIONAL_MESSAGE_TABLES:
+                counts['表清单差异'] += 1
+            continue
+        if _metadata_shapes_match(name, a, b):
+            continue
+        if a['columns'] != b['columns']:
+            counts['字段差异'] += 1
+        elif _plain_spacing(a['definition']) != _plain_spacing(b['definition']):
+            counts['定义或约束差异'] += 1
+        if a['foreign_keys'] != b['foreign_keys']:
+            counts['外键差异'] += 1
+        if a['indexes'] != b['indexes']:
+            indexes = [[{**item, 'expression': _plain_spacing(item['expression'])}
+                        for item in shape['indexes']] for shape in (a, b)]
+            if indexes[0] != indexes[1]:
+                counts['索引差异'] += 1
+    return counts
+
+
+def _aux_match(left, right):
+    return not _aux_issues(left, right)
+
+
+def _check_aux(left, right, label, rel):
+    issues = _aux_issues(left, right)
+    if issues:
+        reason = '，'.join(f'{category} {count} 张表' for category, count in issues.items())
+        raise ValueError(f'{label}：{rel}（{reason}）。请保留结构差异报告，不要删表或改库。')
 
 
 def _normalized(sql, table):
@@ -126,14 +170,15 @@ def replacement_schema_check(source, target, source_peer, target_peer, *, candid
             aux={row[0]:table_shape(c,row[0]) for row in c.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'Msg_%'")}
             if source_aux is None:source_aux=aux
-            elif not _aux_match(source_aux,aux):raise ValueError('B 各分片辅助表结构不一致：'+rel)
-            else:source_aux.update(aux)
+            else:
+                _check_aux(source_aux, aux, 'B 各分片辅助表结构不一致', rel)
+                source_aux.update(aux)
     if reference is None:raise ValueError('B 没有可核对的单聊表结构')
     for rel in message_rels(target):
         with connect(target/rel) as c:
             aux={row[0]:table_shape(c,row[0]) for row in c.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'Msg_%'")}
-            if not _aux_match(aux,source_aux):raise ValueError('A/B 消息分片辅助表结构不一致：'+rel)
+            _check_aux(aux, source_aux, 'A/B 消息分片辅助表结构不一致', rel)
             matched+=len(aux)
             shape=table_shape(c,table_for(target_peer))
             if candidate and shape is not None:

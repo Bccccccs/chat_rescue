@@ -7,17 +7,16 @@ No injection, debug privileges, process launches, memory dumps or termination.
 """
 import ctypes as C
 from ctypes import wintypes as W
-import json
 import os
 from pathlib import Path
 import re
 import struct
-import subprocess
 import time
 from .runtime import current_sid, require_private
 from .workflow import digest, private_json
 from .operations import ALL, check_owner
 from .windows_version import is_windows_42_version
+from .windows_signature import require_tencent_signature
 from .shards import database_rels, check_paths
 from .vendor.capture_keys import verified
 
@@ -45,8 +44,18 @@ class ScanFailure(RuntimeError):
 
 
 def app_info(executable):
+    """Keep the existing live-capture scope independent of offline inspection."""
+    info = inspect_installation(executable)
+    if not is_windows_42_version(info['file_version']):
+        raise ValueError(f"微信 {info['file_version']} 暂不支持实时读取（仅限 4.2.x.x x64）。"
+                         "已有授权资料的账号可以退出微信后离线核验。")
+    return info
+
+
+def inspect_installation(executable):
+    """Check the installed program without starting it or imposing a release range."""
     if os.name != 'nt' or C.sizeof(C.c_void_p) != 8:
-        raise RuntimeError('Windows 实验取钥需要 64 位 Windows Python')
+        raise RuntimeError('程序检查需要 64 位 Windows 运行环境')
     executable = Path(executable).resolve(strict=True)
     if executable.name.casefold() not in ('weixin.exe', 'wechat.exe'):
         raise ValueError('请明确选择原版 Weixin.exe 或 WeChat.exe')
@@ -76,23 +85,9 @@ def app_info(executable):
     if fields[0] != 0xFEEF04BD:
         raise ValueError('版本资源无效')
     parts = (fields[2] >> 16, fields[2] & 0xffff, fields[3] >> 16, fields[3] & 0xffff)
-    if not is_windows_42_version('.'.join(map(str, parts))):
-        raise ValueError('Windows 实验取钥目前仅接受 4.2.x.x；不能据此宣称已实机支持')
-    env = dict(os.environ, CHAT_RESCUE_INSPECT_EXE=str(executable))
-    script = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); "
-              "Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -ErrorAction Stop; "
-              "$s=Get-AuthenticodeSignature -LiteralPath $env:CHAT_RESCUE_INSPECT_EXE; "
-              "@{status=[string]$s.Status;subject=[string]$s.SignerCertificate.Subject}|ConvertTo-Json -Compress")
-    try:
-        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-                                env=env, check=True, capture_output=True, encoding='utf-8',
-                                creationflags=subprocess.CREATE_NO_WINDOW)
-    except subprocess.CalledProcessError:
-        raise RuntimeError('Windows 原生签名检查未完成；请核对系统 PowerShell Security 模块，不绕过签名验证') from None
-    signature = json.loads(result.stdout)
-    if signature.get('status') != 'Valid' or not re.search('Tencent|腾讯', signature.get('subject', ''), re.I):
-        raise ValueError('请使用签名有效的腾讯原版微信程序')
-    return {'executable': str(executable), 'file_version': '.'.join(map(str, parts)),
+    file_version = '.'.join(map(str, parts))
+    require_tencent_signature(executable)
+    return {'executable': str(executable), 'file_version': file_version,
             'sha256': digest(executable), 'signature': 'Valid', 'validation': 'experimental_unverified_client'}
 
 

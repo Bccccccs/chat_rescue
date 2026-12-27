@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -119,6 +120,86 @@ class WindowsMediaTests(unittest.TestCase):
         self.assertEqual(counts['attachment_state_skipped'],1)
         self.assertEqual((counts['video_added'],counts['file_added']),(1,1))
         self.assertFalse(any(path.endswith(TOKEN+'.dat') for path in assets['candidates']))
+
+    def test_unavailable_file_metadata_preserves_message_and_other_media_apply_undo(self):
+        from copy import deepcopy
+        from chat_rescue.media import WINDOWS_FILE_METADATA
+        from chat_rescue.workflow import unpack
+
+        unsupported = b'<msg><appmsg>'
+        with db(self.b_plain / ops.ALL[0]) as c:
+            valid = c.execute('SELECT message_content FROM ' + table_for(A) +
+                              ' WHERE server_id=103').fetchone()[0]
+            c.execute('UPDATE ' + table_for(A) + ' SET message_content=? WHERE server_id=103', (unsupported,))
+        self.install(self.source, self.b_plain)
+        b_before = ops.state(self.source[0], True)
+        output = self.root / 'file-xml'
+        with patch.object(ops, 'ensure_closed'):
+            with patch.object(att, 'resources_for', side_effect=AssertionError('repeated source lookup')):
+                result = self.plan('file-xml')
+            report = result['directions']['A']
+            self.assertEqual((report['added'], report['file_added'], report['file_metadata_unavailable'],
+                              report['attachments_skipped']), (4, 0, 1, 1))
+            self.assertEqual((report['image_added'], report['video_added'], report['voice_added']), (1, 1, 1))
+            self.assertIn(WINDOWS_FILE_METADATA, result['capabilities'])
+            with db(output / 'A-plan/recovered-plain' / ops.ALL[0]) as c:
+                self.assertEqual(c.execute('SELECT message_content FROM ' + table_for(B) +
+                                           ' WHERE server_id=103').fetchone(), (unsupported,))
+            bundle = output / 'B-chat'
+            data = unpack(json.loads((bundle / 'conversation.json').read_bytes()))
+            entry = next(e for e in data['attachments'] if e['kind'] == FILE)
+            self.assertEqual(entry['skip_reason'], 'file-metadata-unavailable')
+            self.assertEqual(entry['files'], [])
+            self.assertIn(WINDOWS_FILE_METADATA, data['capabilities'])
+            bad = deepcopy(data)
+            bad['capabilities'].remove(WINDOWS_FILE_METADATA)
+            with self.assertRaises(ValueError):
+                att.read_entries(bundle, bad)
+            bad = deepcopy(data)
+            next(e for e in bad['attachments'] if e['kind'] == FILE)['files'] = [{}]
+            with self.assertRaises(ValueError):
+                att.read_entries(bundle, bad)
+            bad = deepcopy(data)
+            next(m['fields'] for m in bad['messages'] if m['fields']['server_id'] == 103)['message_content'] = valid
+            with self.assertRaises(ValueError):
+                att.read_entries(bundle, bad)
+            self.assertEqual(sync.apply_sync_plan(output)['state'], 'applied')
+            self.assertFalse(att.path_at(self.target[0].parent,
+                                         att.destination(FILE, B, '2023-11', '测试文档.txt')).exists())
+            for kind, name, raw in [(3, TOKEN + '.dat', PNG), (43, VTOKEN + '.mp4', VIDEO)]:
+                path = att.path_at(self.target[0].parent, att.destination(kind, B, '2023-11', name))
+                self.assertEqual(path.read_bytes(), raw)
+            self.assertEqual(sync.undo_sync_plan(output)['state'], 'undone')
+        self.assertEqual(ops.state(self.target[0], True), self.a_before)
+        self.assertEqual(ops.state(self.source[0], True), b_before)
+
+    def test_file_metadata_skip_does_not_mask_traversal_entities_or_hash_conflicts(self):
+        with db(self.b_plain / ops.ALL[0]) as c:
+            c.row_factory = sqlite3.Row
+            row = dict(c.execute('SELECT * FROM ' + table_for(A) + ' WHERE server_id=103').fetchone())
+        valid = row['message_content']
+        md5 = hashlib.md5(TEXT).hexdigest().encode()
+
+        def collect(raw, windows=True):
+            return att.collect(self.b_plain, self.source[0].parent, B, A,
+                               [{'sender': A, 'fields': {**row, 'message_content': raw}}],
+                               self.root / 'xml-scope', skip_unsupported=windows, skip_unavailable=windows,
+                               skip_unsupported_state=windows, source_resources={})
+
+        for xml, reason in [
+                (valid.replace('测试文档.txt'.encode(), b'../private.txt'), '文件名不安全'),
+                (b'<!DOCTYPE msg [<!ENTITY x "unsafe">]>' + valid, '实体'),
+                (valid.replace(md5, b'0' * 32), 'MD5'),
+                (valid.replace(md5, b'invalid'), 'MD5')]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                collect(xml)
+        for raw in [None, b'<msg/>', valid.replace(md5, b'')]:
+            with self.subTest(missing=raw):
+                entries, originals = collect(raw)
+                self.assertEqual(entries[0]['skip_reason'], 'file-metadata-unavailable')
+                self.assertEqual(originals, {})
+                with self.assertRaises(ValueError):
+                    collect(raw, windows=False)
 
     def test_unknown_state_does_not_hide_resource_identity_conflict(self):
         with db(self.b_plain/ops.ALL[0]) as c:c.execute('UPDATE '+table_for(A)+' SET status=27 WHERE local_type=3')

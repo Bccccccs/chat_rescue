@@ -1,15 +1,86 @@
 """Single-conversation destructive candidate scope; synthetic encrypted accounts only."""
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 import test_cli
-from test_workflow import A, B, FIELDS, db
+from test_workflow import A, B, FIELDS, db, fixture
 from chat_rescue import operations as ops, sync
 from chat_rescue.replacement import make_replace_plan, MODE
 from chat_rescue.cipher import encrypt_database
-from chat_rescue.workflow import table_for, digest, private_json, DirectionMismatch
+from chat_rescue.workflow import (table_for, digest, private_json, DirectionMismatch, save_chat,
+                                  WINDOWS_PARTICIPANT_PROFILE, _source_resources)
+
+
+class SourceSelectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / 'source'
+        fixture(self.root, True)
+        private_json(self.root / 'direction-profile.json', {'direction_profile': WINDOWS_PARTICIPANT_PROFILE})
+        self.bundle = self.root.parent / 'bundle'
+        self.table = table_for(A)
+        with db(self.root / ops.ALL[0]) as c:
+            c.execute('UPDATE ' + self.table + ' SET packed_info_data=? WHERE local_id=1', (bytes.fromhex('08071009'),))
+            c.execute('UPDATE ' + self.table + ' SET packed_info_data=?,server_id=0 WHERE local_id=2',
+                      (bytes.fromhex('08091007'),))
+
+    def test_only_windows_rebuild_can_exclude_a_missing_server_id(self):
+        for host, system, participants in [('Windows', False, False), ('Windows', True, False),
+                                          ('Windows', False, True), ('Darwin', True, True)]:
+            with self.subTest(host=host, system=system, participants=participants), \
+                    patch('chat_rescue.workflow.platform.system', return_value=host), \
+                    self.assertRaisesRegex(ValueError, 'server_id'):
+                save_chat(self.root, B, A, self.bundle, exclude_system_messages=system,
+                          participant_identity_layout=participants)
+        self.assertFalse(self.bundle.exists())
+
+    def test_exclusion_never_masks_invalid_sender_direction_or_negative_id(self):
+        with patch('chat_rescue.workflow.platform.system', return_value='Windows'):
+            for sid, sender, packed, error in (
+                    (0, 999, '08091007', 'outside the selected'),
+                    (None, 9, '08071009', 'packed sender'),
+                    (0, 9, '08091004', 'packed direction'),
+                    (-1, 9, '08091007', 'server_id'),
+                    ('bad-id', 9, '08091007', 'server_id')):
+                with db(self.root / ops.ALL[0]) as c:
+                    c.execute('UPDATE ' + self.table + ' SET server_id=?,real_sender_id=?,packed_info_data=? '
+                              'WHERE local_id=2', (sid, sender, bytes.fromhex(packed)))
+                with self.subTest(sid=sid, sender=sender, packed=packed), self.assertRaisesRegex(ValueError, error):
+                    save_chat(self.root, B, A, self.bundle, exclude_system_messages=True,
+                              participant_identity_layout=True)
+            with db(self.root / ops.ALL[0]) as c:
+                c.execute('UPDATE ' + self.table + ' SET server_id=NULL')
+            with self.assertRaisesRegex(ValueError, '2 条.*空会话'):
+                save_chat(self.root, B, A, self.bundle, exclude_system_messages=True,
+                          participant_identity_layout=True)
+        self.assertFalse(self.bundle.exists())
+
+    def test_bulk_resources_keep_message_and_detail_order_and_reject_identity_conflicts(self):
+        path = self.root / ops.ALL[1]
+        large_id = (1 << 62) + 3
+        with db(path) as c:
+            c.execute('INSERT INTO MessageResourceInfo VALUES(18,11,13,3,1700000010,20,?,6,NULL)', (large_id,))
+            c.execute('INSERT INTO MessageResourceInfo VALUES(19,11,13,3,1700000010,20,500,6,NULL)')
+            c.executemany('INSERT INTO MessageResourceDetail(resource_id,message_id) VALUES(?,?)',
+                          [(24, 18), (22, 18), (20, 19)])
+        before = digest(path)
+        messages = [{'sender': A, 'fields': {'server_id': large_id, 'local_id': 20,
+                                             'local_type': 3, 'create_time': 1700000010}},
+                    {'sender': A, 'fields': {'server_id': 101, 'local_id': 1,
+                                             'local_type': (6 << 32) | 49, 'create_time': 1700000000}}]
+        resources, grouped = _source_resources(self.root, A, messages, False, True)
+        self.assertEqual([r['info']['message_id'] for r in resources], [18, 8])
+        self.assertEqual(set(grouped), {large_id, 101})
+        self.assertEqual([d['resource_id'] for d in grouped[large_id][0]['details']], [22, 24])
+        self.assertNotIn('user_name', resources[0]['info'])
+        self.assertEqual(digest(path), before)
+        messages[0]['fields']['local_id'] = 21
+        with self.assertRaisesRegex(ValueError, '来源图片.*identity collision'):
+            _source_resources(self.root, A, messages, False, True)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows conversation rebuild scope')
@@ -114,6 +185,50 @@ class ReplacementTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '已改变'):
                 sync.apply_sync_plan(self.root/'replace')
         self.assertEqual(ops.state(self.target[0]), self.a_before)
+
+    def test_missing_server_ids_are_counted_separately_and_bound_to_the_confirmed_plan(self):
+        with db(self.b_plain / ops.ALL[0]) as c:
+            c.executemany('INSERT INTO ' + table_for(A) +
+                          '(server_id,local_type,sort_seq,real_sender_id,packed_info_data) VALUES(?,?,?,9,?)',
+                          [(None, 1, 1700000002000, bytes.fromhex('08091007')),
+                           (0, 42, 1700000003000, bytes.fromhex('08091007')),
+                           (0, 10002, 1700000004000, b'system')])
+        self.install(self.source, self.b_plain)
+        b_before = ops.state(self.source[0])
+        output = self.root / 'replace'
+        with patch.object(ops, 'ensure_closed'):
+            result = self.plan()
+            direction = result['directions']['A']
+            self.assertEqual(direction['excluded_missing_server_id'], 2)
+            self.assertEqual(direction['excluded_system_messages'], {'10002': 1})
+            self.assertEqual(direction['added'], 2)
+            self.assertIn('windows-replacement-excluded-local-v1', result['capabilities'])
+            with db(output / 'A-plan/recovered-plain' / ops.ALL[0]) as c:
+                self.assertEqual(c.execute('SELECT server_id FROM ' + table_for(B) +
+                                           ' ORDER BY server_id').fetchall(), [(101,), (102,)])
+            with db(output / 'A-plan/recovered-plain/session/session.db') as c:
+                self.assertEqual(c.execute('SELECT summary FROM SessionTable WHERE username=?', (B,)).fetchone(), ('',))
+            path = output / 'A-plan/plan.json'
+            original = path.read_bytes()
+            plan = json.loads(original)
+            self.assertEqual(plan['report']['excluded_missing_server_id'], 2)
+            plan['report']['excluded_missing_server_id'] = 1
+            path.write_text(json.dumps(plan), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '无编号条数'):
+                sync.apply_sync_plan(output)
+            self.assertFalse((output / 'sync-started.json').exists())
+            self.assertEqual(ops.state(self.target[0]), self.a_before)
+            plan['report']['excluded_missing_server_id'] = 2
+            plan['report']['added'] = 500
+            path.write_text(json.dumps(plan), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '恢复计划发生变化'):
+                sync.apply_sync_plan(output)
+            self.assertFalse((output / 'sync-started.json').exists())
+            path.write_bytes(original)
+            self.assertEqual(sync.apply_sync_plan(output)['state'], 'applied')
+            self.assertEqual(sync.undo_sync_plan(output)['state'], 'undone')
+        self.assertEqual(ops.state(self.target[0]), self.a_before)
+        self.assertEqual(ops.state(self.source[0]), b_before)
 
     def test_other_conversation_server_id_collision_is_not_erased(self):
         with db(self.a_plain/ops.ALL[0]) as c:

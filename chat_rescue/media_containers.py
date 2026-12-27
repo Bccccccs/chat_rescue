@@ -118,7 +118,7 @@ def audio_format(raw):
     raise UnsupportedMediaFormat('语音容器未适配：支持 SILK v3、PCM WAV、AMR-NB；不转码')
 
 
-def video_format(raw):
+def video_format(raw, *, prefer_major=False):
     if raw.startswith(b'\x1a\x45\xdf\xa3'):
         def elements(start, end):
             values=[]
@@ -160,7 +160,9 @@ def video_format(raw):
         raise ValueError('AVI 缺少唯一头部或媒体列表')
     if len(raw)<8 or raw[4:8]!=b'ftyp':
         raise UnsupportedMediaFormat('视频容器尚未适配')
-    pos, boxes = 0, []
+    # Keep only a view of the brand block. Copying mdat can double memory use
+    # for a large video, and we only need to know it is present and nonempty.
+    pos, ftyp, has_media = 0, None, False
     while pos + 8 <= len(raw):
         size, tag = struct.unpack_from('>I4s', raw, pos)
         header = 8
@@ -171,16 +173,24 @@ def video_format(raw):
             size = len(raw) - pos
         if size < header or pos + size > len(raw):
             raise ValueError('视频容器块长度无效')
-        boxes.append((tag, raw[pos+header:pos+size]))
+        if tag == b'ftyp':
+            if ftyp is not None:
+                raise ValueError('视频品牌块无效')
+            ftyp = memoryview(raw)[pos+header:pos+size]
+        elif tag == b'mdat' and size > header:
+            has_media = True
         pos += size
-    if pos != len(raw) or not boxes or boxes[0][0] != b'ftyp':
+    if pos != len(raw) or ftyp is None:
         raise ValueError('视频容器未适配或截断')
-    ftyp = boxes[0][1]
-    if len(ftyp) < 8 or len(ftyp) % 4 or sum(tag == b'ftyp' for tag, _ in boxes) != 1:
+    if len(ftyp) < 8 or len(ftyp) % 4:
         raise ValueError('视频品牌块无效')
-    brands = {ftyp[:4], *(ftyp[i:i+4] for i in range(8, len(ftyp), 4))}
-    if not any(tag == b'mdat' and data for tag, data in boxes):
+    if not has_media:
         raise ValueError('视频缺少媒体数据块')
+    # An explicit MP4 major brand can also declare 3GPP / QuickTime
+    # compatibility. Those additional brands do not change the main format.
+    if prefer_major and ftyp[:4] in (b'mp41', b'mp42', b'M4V '):
+        return 'mp4'
+    brands = {ftyp[:4], *(ftyp[i:i+4] for i in range(8, len(ftyp), 4))}
     if b'qt  ' in brands: return 'mov'
     if brands.intersection((b'3gp4',b'3gp5',b'3gp6',b'3gp7',b'3gp8')): return '3gp'
     if brands.intersection((b'3g2a',b'3g2b',b'3g2c')): return '3g2'

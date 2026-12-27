@@ -25,8 +25,10 @@ def snapshot_options(manifest):
     if manifest.get('version')==4:return {}
     if manifest.get('version')==5:
         from chat_rescue.media import windows_options
+        from chat_rescue.sync import replacement_capabilities
         caps=manifest.get('capabilities',[])
-        if caps[-2:]!=['windows-single-chat-replacement','windows-verified-shard-routing']:
+        direction=manifest.get('directions',{}).get('A',{})
+        if caps[-2:]!=replacement_capabilities(direction):
             raise ValueError('unknown replacement media capabilities')
         return windows_options({'version':5,'capabilities':caps[:-2]})
     raise ValueError('unsupported replacement audit version')
@@ -183,7 +185,7 @@ def audit_task(task):
             raise ValueError('saved export account does not match application plan')
     source, source_rows = read_chat(task/'B-plain', a['owner'], verify_export=True)
     original_a, _ = read_chat(task/'A-plain', b['owner'], verify_export=True)
-    source_eligible = [r for r in source_rows if r[2] not in DEFERRED]
+    source_eligible = [r for r in source_rows if r[2] not in DEFERRED and type(r[0]) is int and r[0] > 0]
     bundle = task/'B-chat'
     bm = json.loads((bundle/'manifest.json').read_text(encoding='utf-8'))
     if bm.get('sha256') != digest(bundle/'conversation.json'):

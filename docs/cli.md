@@ -97,6 +97,10 @@ python3.14 -m chat_rescue apply --plan "$WORK/restore-plan"
 
 ## Windows 与新增离线命令
 
+0.6.1 的 inspect-windows-app 不再按版本前缀拦截官方 x64 程序。离线回执验证完整四段文件版本，不限定发行系列。实时取钥仍限 4.2.x.x。
+
+0.6.1 Windows 单聊替换的协调清单在 directions.A 中增加 excluded_missing_server_id 和 plan_sha256。只有此模式下，来源身份与方向通过核对、编号为空或 0 的条目才排除。数量大于 0 时声明 windows-replacement-excluded-local-v1，预览与本人确认均须显示数量。应用前核对 A 子计划摘要及排除数量。普通 save-chat、旧双向模式及 Mac 不采用这一排除规则。媒体能力见[媒体说明](windows-media.md)。
+
 Windows 运行方式为 `py -3.14 -m chat_rescue`，完整前置条件、PowerShell 示例和支持边界见 [Windows 说明](windows.md)。原有 Mac 参数保留；Windows 不能执行 Mac 的 prepare-key-app/capture-keys。
 
 - `init-work --output <新目录>`：创建私有工作目录；Windows 设置并验证 ACL。

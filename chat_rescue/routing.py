@@ -11,57 +11,95 @@ from .operations import fresh
 CAPABILITY='windows-verified-shard-routing'
 
 
-def routing_inventory(root, owner, peer):
-    root=Path(root);rels=message_rels(root)
-    if len(rels)==1:
-        return {'method':'single-existing-shard','shards':[{'path':rels[0],'timestamp':None,'independent_witnesses':0}]}
-    with connect(root/'message/message_resource.db') as c:
-        names={r['name'] for r in c.execute('PRAGMA table_info(FtsRange)')}
-        if not {'session_id','db_time_stamp','start_local_id','end_local_id','range_type'}<=names:
+def _native_tails(root, owner, peer):
+    """Return one indexed local-ID tail per untouched chat and native timestamp."""
+    ranges = defaultdict(dict)
+    sessions = {}
+    invalid = set()
+    with connect(root / 'message/message_resource.db') as c:
+        names = {r['name'] for r in c.execute('PRAGMA table_info(FtsRange)')}
+        if not {'session_id', 'db_time_stamp', 'start_local_id', 'end_local_id', 'range_type'} <= names:
             raise ValueError('无法核对多分片原生时间标识：缺少兼容 FtsRange；未生成候选')
-        ranges=defaultdict(list)
-        for row in c.execute('SELECT ch.user_name,f.db_time_stamp,f.start_local_id,f.end_local_id,f.range_type '
+        for name, session, stamp, start, end, kind in c.execute(
+                'SELECT ch.user_name,f.session_id,f.db_time_stamp,f.start_local_id,f.end_local_id,f.range_type '
                 'FROM FtsRange f JOIN ChatName2Id ch ON ch.rowid=f.session_id'):
-            name,stamp,start,end,kind=row
-            if (name in (owner,peer) or kind not in (1,2) or type(stamp) is not int or stamp<=0
-                    or type(start) is not int or type(end) is not int or start<1 or end<start):continue
-            ranges[name].append((stamp,start,end))
-    # Use only untouched conversations with one native range timestamp, one
-    # nonempty physical table, and an exactly matching indexed local-ID tail.
-    candidates={name:values for name,values in ranges.items() if len({r[0] for r in values})==1}
-    locations=defaultdict(list)
+            if not isinstance(name, str) or not name or name in (owner, peer):
+                continue
+            if (sessions.setdefault(name, session) != session or type(kind) is not int or kind not in (1, 2)
+                    or type(stamp) is not int or stamp <= 0 or type(start) is not int
+                    or type(end) is not int or start < 1 or end < start):
+                # Never let a partial index appear unique by dropping its unknown ranges.
+                invalid.add(name)
+                continue
+            ranges[name][stamp] = max(end, ranges[name].get(stamp, 0))
+    return {table_for(name): ranges[name] if name not in invalid else {} for name in sessions}
+
+
+def _range_witnesses(root, rels, indexed):
+    locations = defaultdict(dict)
     for rel in rels:
-        with connect(root/rel) as c:
-            tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            for name,values in candidates.items():
-                table=table_for(name)
-                if table not in tables:continue
-                count,tail,first,last=c.execute('SELECT count(*),max(local_id),min(create_time),max(create_time) FROM '+ident(table)).fetchone()
-                if count:locations[name].append((rel,tail,first,last))
-    witnesses=defaultdict(list)
-    for name,locations_for_chat in locations.items():
-        if len(locations_for_chat)!=1:continue
-        rel,tail,first,last=locations_for_chat[0];values=candidates[name]
-        if max(r[2] for r in values)!=tail:continue
-        stamp=values[0][0]
-        witnesses[(rel,stamp)].append((first,last))
-    bindings={};times={}
-    for rel in rels:
-        choices=[(stamp,values) for (path,stamp),values in witnesses.items() if path==rel]
-        if len(choices)!=1 or len(choices[0][1])<2:
-            raise ValueError('无法用至少两个未改动会话唯一核对分片时间标识：'+rel+'；未生成候选')
-        stamp,values=choices[0]
-        if stamp in times:raise ValueError('多个消息分片对应同一时间标识，拒绝猜测')
-        bindings[rel]=(stamp,values);times[stamp]=rel
-    stamps=sorted(times)
-    # The inferred date routing must agree with every independent native witness.
-    for rel,(stamp,values) in bindings.items():
-        for first,last in values:
-            if any(type(value) is not int or value<=0 or
-                   times[stamps[max(0,bisect_right(stamps,value)-1)]]!=rel for value in (first,last)):
-                raise ValueError('原生会话与分片时间范围不一致，拒绝自动分配：'+rel)
-    return {'method':'independent-native-range-witnesses','shards':[
-        {'path':times[stamp],'timestamp':stamp,'independent_witnesses':len(bindings[times[stamp]][1])} for stamp in stamps]}
+        with connect(root / rel) as c:
+            for table, in c.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                if table not in indexed:
+                    continue
+                # Seek the primary key first. Defer full date scans until the mapping is unique.
+                row = c.execute('SELECT local_id FROM ' + ident(table) + ' ORDER BY local_id DESC LIMIT 1').fetchone()
+                if row is not None:
+                    locations[table][rel] = row[0]
+    witnesses = {rel: defaultdict(list) for rel in rels}
+    ambiguous = defaultdict(int)
+    for table, tails in locations.items():
+        # Both sets must be complete and bijective. Never resolve ties by date,
+        # filename or a partial match on a different shard of the same chat.
+        stamps = indexed[table]
+        by_tail = {tail: stamp for stamp, tail in stamps.items()}
+        if (len(stamps) != len(tails) or len(by_tail) != len(stamps)
+                or any(type(tail) is not int for tail in tails.values())
+                or set(tails.values()) != by_tail.keys()):
+            for rel in tails:
+                ambiguous[rel] += 1
+            continue
+        for rel, tail in tails.items():
+            witnesses[rel][by_tail[tail]].append(table)
+    return witnesses, ambiguous
+
+
+def routing_inventory(root, owner, peer):
+    root = Path(root)
+    rels = message_rels(root)
+    if len(rels) == 1:
+        return {'method': 'single-existing-shard',
+                'shards': [{'path': rels[0], 'timestamp': None, 'independent_witnesses': 0}]}
+    witnesses, ambiguous = _range_witnesses(root, rels, _native_tails(root, owner, peer))
+    times = {}
+    for rel, choices in witnesses.items():
+        if len(choices) > 1:
+            raise ValueError(f'{rel} 的原生时间标识冲突，其他会话指向 {len(choices)} 个时间标识。'
+                             '已停止预览，请保留目标账号全部分片，不要手动删库。')
+        count = sum(map(len, choices.values()))
+        if count < 2:
+            raise ValueError(f'目标分片 {rel} 可核对的独立会话为 {count}/2，另有 {ambiguous[rel]} 个会话的'
+                             '搜索范围与分片无法唯一对应。每片至少需要两个未改动会话。'
+                             '请核对目标账号的完整 db_storage，保留全部分片和索引；未生成候选。')
+        stamp = next(iter(choices))
+        if stamp in times:
+            raise ValueError('多个消息分片对应同一时间标识，拒绝猜测')
+        times[stamp] = rel
+    stamps = sorted(times)
+    shards = []
+    for stamp in stamps:
+        rel = times[stamp]
+        tables = witnesses[rel][stamp]
+        with connect(root / rel) as c:
+            for table in tables:
+                first, last, complete = c.execute(
+                    'SELECT min(create_time),max(create_time),count(create_time)=count(*) FROM ' + ident(table)
+                ).fetchone()
+                if not complete or any(type(value) is not int or value <= 0 or
+                        times[stamps[max(0, bisect_right(stamps, value)-1)]] != rel for value in (first, last)):
+                    raise ValueError('原生会话与分片时间范围不一致，拒绝自动分配：' + rel)
+        shards.append({'path': rel, 'timestamp': stamp, 'independent_witnesses': len(tables)})
+    return {'method': 'independent-native-range-witnesses', 'shards': shards}
 
 
 def routed_restore(bundle, base, owner, output, inventory, *, include_voice=False, include_attachments=False, target_asset_root=None, voice_routing=None):
@@ -83,7 +121,7 @@ def routed_restore(bundle, base, owner, output, inventory, *, include_voice=Fals
             read_entries(bundle,unpack(data))
         if include_attachments:
             from .attachments import read_entries
-            read_entries(bundle,unpack(data))
+            read_entries(bundle,unpack(data),keep_payload=False)
     definitions=inventory['shards'];groups=defaultdict(list)
     times=[item['timestamp'] for item in definitions]
     for message in data['messages']:

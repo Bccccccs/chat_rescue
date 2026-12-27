@@ -23,44 +23,41 @@ Chat Rescue 面向这样的情况：**你误删了和某个人的一段微信单
 
 **不会命令行也可以从桌面版开始。先选你的系统：**
 
-- **Windows：[零基础操作教程：下载、选择账号、核验昵称、确认预览](docs/windows-beginner-guide.md)** · [下载安装包](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.0)
+- **Windows：[零基础操作教程：下载、选择账号、核验昵称、确认预览](docs/windows-beginner-guide.md)** · [下载安装包](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.1)
 - **Mac：[零基础手把手教程](docs/beginner-guide.md)** · [下载安装包](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.5.0)
 - 读取失败、找不到 B 或按钮变灰：[Windows 常见卡点](docs/windows-beginner-guide.md#遇到问题先看这里) · [详细排查](docs/troubleshooting.md)
 
 现有下载均为**实验预发布**。电脑显示、语音播放、图片/视频打开及手机迁移需要分别验收；生成候选或数据库验证通过，不代表这些结果已经通过。
 
-## 0.6.0 重点改进：更容易选账号、看清结果和继续任务
+## Windows 0.6.1 怎么恢复一段聊天
 
-- **三步完成主要操作**：准备并读取账号 → 检查恢复预览 → 应用与结果。原来重复的登录、读取页面已合并。
-- **昵称和目录一起看**：统一历史账号索引、下拉标签与详情，区分“首次未识别”“上次识别待核验”“本次已核验”“目录缺库/失效”。历史名字只是提示，不会自动替你选来源或目标。
-- **账号角色由你决定**：来源和目标可以任意顺序读取；多账号目录不再误当成多个微信进程，不把恢复角色永久绑定某个进程。保留程序签名、路径、SID、全库 HMAC/完整性与本人身份核验。
-- **支持的内容继续恢复**：常见媒体逐类校验；缺本地媒体、缺可验证图片参数或附件消息状态未适配时跳过对应本体，并在预览按原因和数量汇总。身份冲突、数据库损坏和哈希变化仍会停止。
-- **任务能够接续**：新增本机继续、导出和载入接续任务；迁入旧预览与回执保持历史只读，新电脑重新核验并生成新预览。
-- **程序包不附微信**：使用本机腾讯官方微信，无需卸载重装。内置 Python、SQLCipher 和离线文档，完整解压后打开 `ChatRescue.exe`。
+**先备份你还保留的记录。** 这会用对方的记录替换你电脑里的整段单聊，只有你还保留的消息也会被移除。请先取得双方同意，并在提供方的电脑微信中核对聊天是否完整。
 
-![Windows 0.6.0 三步操作示意](docs/images/windows-060-workflow.svg)
+1. **选择两个账号**。左边选误删方，右边选提供方。可直接选微信设置里的存储位置，按提示分别登录并核对昵称。想恢复图片、视频和文件或语音，先勾选对应选项。
+2. **核对聊天记录**。退出电脑微信后生成预览，核对日期、导入和替换数量。缺编号的消息、缺少的媒体会分开统计。
+3. **确认恢复**。确认后才写入电脑。保留备份，在微信打开聊天查看，手机需要另行迁移。
 
-**操作入口：[从下载到恢复的傻瓜图解](docs/windows-beginner-guide.md) · [手动找账号目录去哪里找](docs/windows-beginner-guide.md#手动找账号目录去哪里找) · [本轮完整工作总结](docs/releases/v0.6.0.md)。**
+[跟着按钮操作](docs/windows-beginner-guide.md) · [找不到账号](docs/windows-beginner-guide.md#手动找账号目录去哪里找) · [新版改进与限制](docs/releases/v0.6.1.md)
 
 首次账号与目录的自动对应仍有限制；普通模式共享当前 Windows 用户的微信配置，不能保证登录缓存隔离。真实 4.2.0.50 取钥、未知语音库结构、媒体打开/播放和新电脑完整流程仍需实机验收。电脑或手机上的实际结果分别核对，不能把“生成候选”“跳过本体”当作全部恢复成功。[精确媒体范围](docs/windows-media.md) · [识别证据与限制](docs/windows-account-discovery.md)。
 
-## 版本与下载（2026-11-09）
+## 版本与下载（2026-12-27）
 
-**Mac 当前下载 0.5.0；Windows 当前下载 0.6.0。均为实验预发布，尚无正式稳定版。**
+**Mac 当前下载 0.5.0；Windows 当前下载 0.6.1。均为实验预发布，尚无正式稳定版。**
 
 | 平台 | 当前下载版 | 主要功能 | 安装文件 |
 | --- | --- | --- | --- |
 | Mac · Apple Silicon | [0.5.0 媒体实验版](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.5.0) | 五步向导；可选媒体实验；恢复写入仍限单消息分片 | `Chat-Rescue-0.5.0-macOS-arm64.zip` |
-| Windows · x64 | [0.6.0 账号与媒体整合实验版](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.0) | 三步向导；历史昵称与目录选择；现有多分片；可选媒体与任务接续 | `Chat-Rescue-0.6.0-Windows-x64-Setup.exe` 或 `Chat-Rescue-0.6.0-Windows-x64-Portable.zip` |
+| Windows · x64 | [0.6.1 聊天恢复实验版](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.1) | 三步向导；历史昵称与目录选择；现有多分片；可选媒体与任务接续 | `Chat-Rescue-0.6.1-Windows-x64-Setup.exe` 或 `Chat-Rescue-0.6.1-Windows-x64-Portable.zip` |
 
-Mac 当前适配微信 **4.1.13**；Windows 版本入口允许 **4.2.x.x x64**，仍须逐库验证与结构核对。已有 **4.2.0.12** 取钥/导出证据，以及 **4.2.0.13** 所提供账号对的文本参与者映射证据；放行版本号不等于该版本全部功能已验收。微信版本号与本工具版本号是两套编号。
+Mac 当前适配微信 **4.1.13**；Windows 官方 **x64** 微信的安装检查与已有授权资料的离线恢复不限定版本范围，仍须逐库验证与结构核对。实时读取仍限 4.2.x.x。已有 **4.2.0.12** 取钥/导出证据，以及 **4.2.0.13** 所提供账号对的文本参与者映射证据；放行版本号不等于该版本全部功能已验收。微信版本号与本工具版本号是两套编号。
 
 [完整版本对照与历史版本](docs/releases/README.md) · [Mac 安装教程](docs/macos-deployment.md) · [Windows 安装教程](docs/windows-deployment.md)
 
 
 **Mac 0.5.0 媒体实验版：** [下载安装包](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.5.0)。可选恢复原语音、图片、视频和文件附件，补齐已有消息缺失的本地内容，附件参与备份、应用、失败回撤和撤回。图片DAT在有可验证来源时转换目标账号加密，原始图片载荷不变。见[附件实验说明](docs/attachment-recovery.md)与[语音说明](docs/voice-recovery.md)。Mac可检查全部消息分片，实际恢复写入仍限单分片；微信内查看/播放/打开及手机迁移尚未验收。媒体功能需在读取页显式开启。
 
-**Windows 0.6.0 实验版：** [下载安装包 / 便携包](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.0)，内置 Python、SQLCipher 和时区数据。来源和目标由本人选择，可任意顺序登录并读取，每次仅打开一个微信，换账号前正常退出。来源聊天须先在电脑完整可见。双方核验后生成 B→A 单聊替换预览，确认具体移除/导入数量和原件后才能应用。[三步教程](docs/windows-beginner-guide.md) · [安装部署](docs/windows-deployment.md)。下文 Mac 副本取钥流程仅适用于 Mac。
+**Windows 0.6.1 实验版：** [下载安装包 / 便携包](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.1)，内置 Python、SQLCipher 和时区数据。来源和目标由本人选择，可任意顺序登录并读取，每次仅打开一个微信，换账号前正常退出。来源聊天须先在电脑完整可见。双方核验后生成 B→A 单聊替换预览，确认具体移除/导入数量和原件后才能应用。[三步教程](docs/windows-beginner-guide.md) · [安装部署](docs/windows-deployment.md)。下文 Mac 副本取钥流程仅适用于 Mac。
 
 项目开源，提供 Mac Apple Silicon 和 Windows x64 桌面向导，以及取钥、单聊导出、视角转换、备份、预览和应用的命令行工具。两平台的版本与功能范围不同，请按对应教程操作；下方副本、权限与命令说明中的 Mac 流程不能用于 Windows。
 
@@ -172,7 +169,7 @@ python3.14 -m chat_rescue doctor
 
 **不会写代码可以使用吗？** 可以先按 [Windows 零基础教程](docs/windows-beginner-guide.md) 或 [Mac 零基础教程](docs/beginner-guide.md) 使用桌面版。需要协助时，可让具备本机文件和终端权限的 agent 按 [AGENTS.md](AGENTS.md) 操作；登录、授权、身份确认和验收由本人完成。
 
-**语音、照片、视频和文件附件也能恢复吗？** Mac 0.5.0 与 Windows 0.6.0 均提供默认关闭的媒体实验开关。媒体必须仍有本地内容，并满足密钥、关联和目标证据要求；仅有消息条目或缩略图不能保证原内容可恢复。Windows 0.6.0 扩展标准 SILK、PCM WAV、AMR-NB，以及 MP4/MOV/M4V/AVI/MKV/WebM/3GP/3G2 容器识别，图片包括 JPEG、PNG、GIF、WebP、明确 BMP、HEIF/AVIF、TIFF、JPEG XL 和 WXGF。**识别和保留容器不等于微信能解码播放**；未知格式及缺库/本地内容/图片解密证据时跳过本体并计数，身份/资源冲突、现有库完整性和哈希异常仍停止。Windows DAT V2 独立图片密钥自动获取尚未实机适配，缺证据的图片不会记为恢复成功。详见 [Windows 媒体说明](docs/windows-media.md)、[Mac 语音](docs/voice-recovery.md) 与 [Mac 附件](docs/attachment-recovery.md)。
+**语音、照片、视频和文件附件也能恢复吗？** Mac 0.5.0 与 Windows 0.6.1 均提供默认关闭的媒体实验开关。媒体必须仍有本地内容，并满足密钥、关联和目标证据要求；仅有消息条目或缩略图不能保证原内容可恢复。Windows 0.6.1 扩展标准 SILK、PCM WAV、AMR-NB，以及 MP4/MOV/M4V/AVI/MKV/WebM/3GP/3G2 容器识别，图片包括 JPEG、PNG、GIF、WebP、明确 BMP、HEIF/AVIF、TIFF、JPEG XL 和 WXGF。**识别和保留容器不等于微信能解码播放**；未知格式及缺库/本地内容/图片解密证据时跳过本体并计数，身份/资源冲突、现有库完整性和哈希异常仍停止。Windows DAT V2 独立图片密钥自动获取尚未实机适配，缺证据的图片不会记为恢复成功。详见 [Windows 媒体说明](docs/windows-media.md)、[Mac 语音](docs/voice-recovery.md) 与 [Mac 附件](docs/attachment-recovery.md)。
 
 **聊天分在多个数据库里怎么办？** Windows 支持核验已有的全部规范编号消息分片，再按经验证的原生证据路由恢复；当前源码另增加多媒体库语音处理，仍须唯一目标关联，不自动新建分片。Mac 可检查全部消息分片，恢复写入仍限单消息片/单媒体库。不能把“检查了所有库”当作“所有库都支持写入恢复”。
 

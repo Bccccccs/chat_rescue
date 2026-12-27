@@ -101,6 +101,48 @@ class SchemaCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'辅助表结构'):
             replacement_schema_check(self.source,self.target,A,B)
 
+    def test_known_group_time_index_explicit_ascending_is_equivalent(self):
+        with db(self.source/'message/message_0.db') as c:
+            group_time_schema(c)
+            c.execute('DROP INDEX MessageGroupTimeInfo_CHAT_GROUP')
+            c.execute('CREATE INDEX NativeIndex ON MessageGroupTimeInfo (chatname_id ASC, group_id ASC)')
+        self.assertEqual(replacement_schema_check(self.source,self.target,A,B)['state'], 'matched')
+        with db(self.source/'message/message_0.db') as c:
+            c.execute('DROP INDEX NativeIndex')
+            c.execute('CREATE INDEX NativeIndex ON MessageGroupTimeInfo (chatname_id ASC, group_id COLLATE NOCASE)')
+        with self.assertRaisesRegex(ValueError,'辅助表结构'):
+            replacement_schema_check(self.source,self.target,A,B)
+
+    def test_auxiliary_plain_column_and_index_spacing_does_not_change_layout(self):
+        for root, spacing in ((self.source, ' '), (self.target, '')):
+            with db(root/'message/message_0.db') as c:
+                c.execute('DROP TABLE DeleteInfo')
+                c.execute(f'CREATE TABLE DeleteInfo (chat_name_id INTEGER,{spacing}delete_table_name TEXT)')
+                c.execute(f'CREATE INDEX DeleteIndex ON DeleteInfo{spacing}(chat_name_id,{spacing}delete_table_name)')
+        self.assertEqual(replacement_schema_check(self.source,self.target,A,B)['state'], 'matched')
+        with db(self.target/'message/message_0.db') as c:
+            c.execute('DROP INDEX DeleteIndex')
+            c.execute('CREATE INDEX DeleteIndex ON DeleteInfo(chat_name_id,delete_table_name DESC)')
+        with self.assertRaisesRegex(ValueError,'索引.*1'):
+            replacement_schema_check(self.source,self.target,A,B)
+
+    def test_auxiliary_report_summarizes_categories_without_private_names(self):
+        with db(self.target/'message/message_0.db') as c:
+            c.execute('CREATE TABLE unknown_private_table(synthetic INTEGER)')
+            c.execute('ALTER TABLE Name2Id ADD COLUMN unknown_private_field INTEGER')
+        with self.assertRaisesRegex(ValueError,'A/B 消息分片辅助表结构不一致') as error:
+            replacement_schema_check(self.source,self.target,A,B)
+        self.assertIn('表清单差异 1', str(error.exception))
+        self.assertIn('字段差异 1', str(error.exception))
+        self.assertNotIn('unknown_private', str(error.exception))
+
+    def test_auxiliary_punctuation_inside_check_literals_is_significant(self):
+        for root, literal in ((self.source, 'a,b'), (self.target, 'a, b')):
+            with db(root/'message/message_0.db') as c:
+                c.execute(f"CREATE TABLE AnotherAux(x TEXT CHECK(x != '{literal}'))")
+        with self.assertRaisesRegex(ValueError, '定义或约束差异 1'):
+            replacement_schema_check(self.source,self.target,A,B)
+
     def test_reordered_metadata_still_rejects_changed_sort_direction(self):
         reordered_metadata(self.source);reordered_metadata(self.target,reverse=True)
         with db(self.target/'session/session.db') as c:

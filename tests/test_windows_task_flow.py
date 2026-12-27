@@ -145,6 +145,15 @@ class TaskBridgeTests(unittest.TestCase):
                     'database_root':str(root),'verified_databases':list(ALL),'verified_required_databases':4})
         return {'root':str(root),'owner':'synthetic','keys':str(keys)},receipt,rels
 
+    def test_offline_revalidation_accepts_newer_version_but_checks_every_database(self):
+        selected,receipt,rels=self.old_inventory_material(True)
+        payload=json.loads(receipt.read_text())
+        receipt.write_text(json.dumps({**payload,'file_version':'4.3.1.9'}),encoding='utf-8')
+        with patch.object(backend,'verify_page_hmac') as check:
+            metadata,_,_=backend.reverify_material(selected)
+        self.assertEqual(metadata['file_version'],'4.3.1.9')
+        self.assertEqual({call.args[1] for call in check.call_args_list},set(rels))
+
     def test_old_inventory_is_refreshed_only_after_current_keys_and_integrity_pass(self):
         selected,receipt,rels=self.old_inventory_material(True); before=receipt.read_bytes()
         with patch.object(backend,'ensure_closed'),patch.object(backend,'verify_page_hmac') as hmac_check, \

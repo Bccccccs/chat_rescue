@@ -50,8 +50,8 @@ class DesktopBridgeTests(unittest.TestCase):
             apply.assert_not_called()
 
     def test_confirmed_ready_plan_uses_existing_coordinated_apply(self):
-        with patch.object(backend, 'apply_sync_plan', return_value={'state': 'applied'}) as apply:
-            self.assertEqual(backend.dispatch(self.apply_request())['state'], 'applied')
+        with patch.object(backend, 'apply_sync_plan', return_value={'state': 'applied', 'accounts': {'A': {'assets_after': {}}}}) as apply:
+            self.assertEqual(backend.dispatch(self.apply_request()), {'state': 'applied'})
             apply.assert_called_once_with(str(self.plan.resolve()))
 
     def test_client_confirmation_cannot_precede_database_application(self):

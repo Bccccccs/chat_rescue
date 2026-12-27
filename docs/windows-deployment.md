@@ -1,61 +1,64 @@
 # Windows 安装包与跨电脑部署
 
-0.6.0 整合包：完整解压即用，保留内置运行时/SQLCipher，不含微信且不要求重装；使用本机官方微信。复制程序不会自动复制私有工作区，通过“导出接续任务/载入接续任务”转移当前任务，并在新电脑重新定位双方实库、核验和生成新预览。旧应用或中断回执仅供查看。详见 [三步操作与换机教程](windows-beginner-guide.md)。以下为当前 0.6.0 安装说明。
-
-只想跟着操作，请看 [Windows 零基础操作教程](windows-beginner-guide.md)；本文补充安装和构建细节。
-
-0.6.0 同时提供默认关闭的 Windows 媒体本体实验开关：原语音及图片/视频/文件可独立启用，语音须补齐媒体库密钥，附件须本地文件和可验证目标证据。媒体仅有合成离线与加密应用/撤回验证，真实 Windows 结构、打开/播放与手机迁移未验收；缺本地媒体或可验证图片条件时跳过本体并计数，已有库 HMAC/完整性、身份或关联冲突仍停止。详见 [Windows 媒体实验](windows-media.md)。
-
-0.6.0 Windows 桌面版只生成 **B → A 单会话替换**：B 是唯一聊天来源，A 原会话在候选副本中移除后重建，其他会话和 A 草稿保留，B 不写入。系统类型 10000、10002 暂不导入并按类型计数；不把其他未知方向或发送者错误当作中立条目忽略。未知普通方向显示实际值、预期值和类型并停止。替换会移除 A 独有的此会话消息，必须先核对具体移除/导入数量与原件，再确认应用；不要人工删除真实聊天。CLI 原有双向模式保留，不能将其说明当作本版桌面默认行为。
-
-本文对应 **Windows 0.6.0（x64）** 的已发布实验安装包。[完整平台与版本对照](releases/README.md)。
-
-
-0.6.0 提供 Windows x64 安装包和便携 ZIP。Python 3.14.10、SQLCipher 4.5.2 community DLL、tzdata 2025.2 时区数据、后端源码及第三方许可一起打包，使用安装目录内的相对路径。使用者不需要安装 Python、配置 SQLCipher、修改 PATH 或保留开发者的源码目录。
+**Windows 0.6.1 x64 实验版**可选择安装版或便携版。两者使用本机腾讯官方微信，均不附带微信，也不要求卸载或重装微信。[下载 0.6.1](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.1) · [三步操作教程](windows-beginner-guide.md) · [完整版本对照](releases/README.md)
 
 ## 新电脑使用
 
-1. 从项目 [0.6.0 Release](https://github.com/Bccccccs/chat_rescue/releases/tag/v0.6.0) 下载 `Chat-Rescue-0.6.0-Windows-x64-Setup.exe`，可使用同页 `SHA256SUMS.txt` 核对文件。
-2. 双击安装，默认仅安装到当前用户的 `%LOCALAPPDATA%\Programs\ChatRescue`，提供开始菜单和可选桌面快捷方式。需要 Windows 10 build 19041+ / Windows 11 x64，以及系统 .NET Framework 4.8+；安装器检测 .NET，缺失时显示官方安装/修复提示并停止，不静默提权。其他 Windows 版本、ARM64 和干净虚拟机的完整兼容性尚未验收。
-3. 启动 Chat Rescue，点击“自动检查并准备”。已安装的原版微信可通过系统信息发现，发现失败时由本人选择程序。微信本体、账号登录和手机确认由本人完成。
-4. 来源和目标可任意顺序登录并读取；换账号前正常退出微信。从手机 B 导入与 A 的聊天（电脑 B 已有完整记录则直接核对），确认内容和时间范围后再读取 B。核对当前目录与身份，双方读取成功且微信退出后生成预览。版本入口允许微信 **4.2.x.x x64**，仍执行全部库与结构检查；**4.2.0.13** 已有该账号对文本参与者映射证据，不能外推所有类型、客户端显示或媒体播放已验收。
-5. 对本次具体预览确认后应用；电脑显示与手机迁移分别验收。详细步骤见 [桌面向导](windows-desktop.md)。
+1. 确认系统为 Windows 10 build 19041+ 或 Windows 11 x64，具备 .NET Framework 4.8+。准备本机腾讯官方微信 x64。其他 Windows 版本、ARM64 和干净虚拟机的完整兼容性尚未验收。
+2. 从项目发布页下载下表中的一项，可用同页的 [SHA256SUMS.txt](https://github.com/Bccccccs/chat_rescue/releases/download/v0.6.1/SHA256SUMS.txt) 核对文件。
+3. 打开 Chat Rescue，点 **“检查并开始”**。如果没有自动找到微信，点“选择微信程序”选择官方 `Weixin.exe` 或 `WeChat.exe`。通过检查后，可在页面底部展开“查看程序和备份位置”。签名检查超时可核对系统时间和网络，系统 PowerShell 组件不可用时请联系管理员。
+4. 操作按 **选择两个账号 → 核对聊天记录 → 确认恢复** 进行。先得到双方授权并备份。需要媒体时，在授权卡片的“同时恢复”一行勾选。提供方 B 的聊天需在 B 自己的电脑微信完整可见。两边可按任意顺序核验。找不到账号时点“选择微信文件夹”，选择 `xwechat_files` 或直接包含它的目录，再核对列表。
+5. 保持微信退出，点“生成恢复预览”。**恢复时会用 B 的记录重建误删方 A 的整段单聊，A 独有的消息可能被移除。** 其他聊天和 A 草稿保留，B 只读。核对预览后点“已核对，下一步确认恢复 →”，再点“确认恢复这段聊天”。确认弹窗中的具体计划后才会写入。电脑显示、媒体和手机迁移需要分别验收。
 
-运行依赖已经随包提供，安装后无需联网下载它们。下载发布文件需要网络，微信自身的登录与同步另有其网络需求。便携 ZIP 解压后运行 `ChatRescue.exe`，必须保留同目录的 `runtime`、`app`、`backend-config.json` 和许可文件，不能只复制 EXE。
+**微信版本要求因读取方式而异。** 程序检查、使用已有授权资料离线重新核验和恢复都不要求版本号以 4.2 开头。请保留密钥与配套回执，回执须有完整四段版本号。微信须通过官方签名与 x64 架构检查，账号和数据库须重新核验。未逐一实机验收其他版本。若需登录微信实时读取账号，仍限微信 4.2.x.x x64，一次登录一个账号。
 
-当前安装包尚未进行项目代码签名，Windows 可能显示未知发布者或阻止运行；不建议关闭安全功能。普通用户可等待签名版本，开发验证者自行核对仓库、发布来源与校验文件。打包不包含任何账号、密钥、数据库或开发者机器绝对路径。
+| 下载 | 安装方式 |
+| --- | --- |
+| [Chat-Rescue-0.6.1-Windows-x64-Setup.exe](https://github.com/Bccccccs/chat_rescue/releases/download/v0.6.1/Chat-Rescue-0.6.1-Windows-x64-Setup.exe) | 双击安装到当前用户的 `%LOCALAPPDATA%\Programs\ChatRescue`，提供开始菜单和可选桌面快捷方式。 |
+| [Chat-Rescue-0.6.1-Windows-x64-Portable.zip](https://github.com/Bccccccs/chat_rescue/releases/download/v0.6.1/Chat-Rescue-0.6.1-Windows-x64-Portable.zip) | 点“全部解压”，运行文件夹里的 `ChatRescue.exe`。请保留同目录的 `runtime`、`app`、`backend-config.json`、文档和许可文件。 |
+
+Chat Rescue 安装程序尚未进行项目代码签名，Windows 可能显示未知发布者或阻止运行。请核对来源和校验文件，无法确认时停止安装，不要关闭系统安全功能。工具在启动恢复流程前还会单独核对腾讯微信程序的签名。
 
 ## 自动配置的边界
 
-| 项目 | 安装包的处理 |
+| 项目 | 处理方式 |
 | --- | --- |
-| 没有 Python / 没有 SQLCipher | 使用包内固定版本，安装时自动展开 |
-| 已有其他 Python / SQLCipher | 仍使用包内运行时，避免修改全局环境 |
-| .NET Framework 4.8+ | 使用系统运行时；缺失时在安装阶段提示修复，不把 SDK 安装到用户电脑 |
-| 首次账号、密钥、历史任务 | 从当前用户私有工作目录开始；不从其他电脑或旧实验借用 |
-| 原版微信与账号 | 本人安装、登录、授权和核对，不分发或修改微信本体 |
-| 升级与卸载 | 程序文件与用户资料分离；卸载保留私有任务、密钥、备份和微信记录 |
+| Python、SQLCipher 和时区数据 | 使用包内的 Python 3.14.10、SQLCipher 4.5.2 community DLL 和 tzdata 2025.2，无需单独下载安装，不修改全局 PATH。 |
+| .NET Framework 4.8+ | 使用系统运行时。安装器发现缺失时提示安装或修复并停止，不静默提权。 |
+| 微信与账号 | 由本人安装、登录、授权和确认。微信登录与同步仍需满足微信自身的网络要求。 |
+| 图片、视频、文件与语音 | 媒体选项默认关闭。在第一步选择后，程序只处理可核对的本地媒体，逐项统计跳过原因。更改语音选项需重新读取双方。 |
+| 升级与卸载 | 程序和用户资料分开保存。卸载程序会保留私有任务、密钥、备份和微信记录。 |
 
-用户资料默认位于 `%LOCALAPPDATA%\ChatRescue\Desktop`，其中密钥和任务使用私有 ACL。不要把该目录作为普通安装包传给别人。跨电脑分享只使用经双方授权和校验的单聊 bundle；B 导出给 A 的流程见 [Windows CLI](windows.md)，各电脑分别定位本人的库和密钥。安装包可以部署到多台电脑，不代表不同电脑间会自动同步聊天。
+默认工作区为 `%LOCALAPPDATA%\ChatRescue\Desktop`，可点 **“打开备份与任务文件夹”** 查看。工作区有私有访问权限，可能含密钥、聊天和整库原件，绝不能作为安装包交给他人。
+
+## 换电脑继续任务
+
+仅复制程序不能转移聊天和任务。同一位授权操作者可在旧电脑点 **“导出任务到另一台电脑”**，私密复制生成的整个目录。在新电脑点 **“从另一台电脑导入任务”**，选择包含 `transfer.json` 的目录。软件会核对清单和哈希。
+
+新电脑仍需准备双方实际微信数据，重新选择目录、核验账号并生成新预览。旧预览和应用或中断回执仅供查看，无法跨电脑直接应用或撤回。已应用或中断时先保留原件、核查回执，不重复应用。详细操作见[换电脑继续任务](windows-beginner-guide.md#换电脑继续任务)。
+
+不同参与者之间只交付双方授权、核验过的单聊 bundle，不传递整个工作区、换机任务、账号目录或密钥。操作见 [Windows CLI](windows.md)。
+
+## 从旧版升级到 0.6.1
+
+等待当前操作完成，关闭 Chat Rescue 后安装新版。便携版请完整解压到新目录，避免混用新旧文件。打开后检查左下角是否显示 0.6.1。保留旧任务、密钥、原件和报告。对未应用的任务重新核验并生成新预览，特别留意缺少消息编号而不导入的数量，以及媒体文件跳过原因。
+
+如果原任务有应用或中断历史，先核查结果。只有开始回执或应用结果不明确时，保持微信退出，按[失败处理](troubleshooting.md)操作。不要修改回执或重新应用。
 
 ## 维护者构建
 
-在 Windows x64 构建机安装 Python 3.14+ 与 Inno Setup 6.7.4。固定源码提交后，在仓库根目录执行：
+在 Windows x64 构建机准备 Python 3.14 与 Inno Setup 6.7.4。固定源码提交后，在仓库根目录执行以下命令。
 
 ```powershell
-py -3.14 desktop/windows/package.py --iscc 'C:\你的InnoSetup目录\ISCC.exe' --output 'dist\windows-release-0.6.0'
+py -3.14 desktop/windows/package.py --iscc 'C:\你的InnoSetup目录\ISCC.exe' --output 'dist\windows-release-0.6.1'
 ```
 
-构建器从官方 Python 和固定 NuGet 来源获取依赖并核对写在源码中的 SHA256；也接受 `--python-archive`、`--cipher-archive` 使用本地同哈希缓存。Inno Setup 从[官方页面](https://jrsoftware.org/isdl.php)取得并验证签名，仅作为构建工具，不安装到最终用户电脑。`--output` 必须是尚不存在的新目录，失败现场保留；`--allow-dirty` 仅供本地构建试验，公开发布使用已提交的干净源码。
+构建器从固定来源获取依赖，核对源码内的 SHA256，也接受 `--python-archive`、`--cipher-archive` 使用同哈希缓存。Inno Setup 从[官方页面](https://jrsoftware.org/isdl.php)取得并验证签名，仅用作构建工具。请用尚不存在的新目录作为 `--output`。保留失败现场，`--allow-dirty` 仅供本地试验。公开发布使用已提交的干净源码。
 
-产物为安装 EXE、便携 ZIP、`SHA256SUMS.txt`，以及包含文件清单与源码提交标识的 `portable/release-manifest.json`。仅 Git 索引内允许的源码、文档、许可进入包；忽略缓存、数据库、密钥和私人截图。包内 Python 用独立 `._pth`，不引用源码工作区或系统 PYTHONPATH。维护者运行打包后的 doctor 和空白设置检查，再验证安装、启动、移动目录及卸载后资料保留。
+产物包括安装 EXE、便携 ZIP、`SHA256SUMS.txt`，以及包含文件清单与源码提交标识的 `portable/release-manifest.json`。只打包 Git 索引内允许的源码、文档和许可，排除缓存、数据库、密钥及私人截图。包内 Python 使用独立的 `._pth` 和相对路径，不依赖开发者源码目录或全局 PYTHONPATH。
 
-Python 嵌入式发行的隔离机制依据 [Python 官方文档](https://docs.python.org/3.14/using/windows.html#the-embeddable-package)。.NET Framework 的系统前置条件见 [Microsoft 文档](https://learn.microsoft.com/en-us/dotnet/framework/install/on-windows-and-server)。SQLCipher 的分发和声明要求见 [上游许可](https://www.zetetic.net/sqlcipher/license/)；包内附原文和相关组件声明。
+构建依赖及分发说明见 [Python 嵌入式发行](https://docs.python.org/3.14/using/windows.html#the-embeddable-package)、[Microsoft .NET Framework](https://learn.microsoft.com/en-us/dotnet/framework/install/on-windows-and-server) 和 [SQLCipher 许可](https://www.zetetic.net/sqlcipher/license/)。包内附相关许可和声明。
 
 ## 当前验证
 
-本机已完成：嵌入式运行时 doctor、空白账号设置、中文目录实际安装、安装后的 GUI 启动、卸载与用户资料保留。恢复合成集和中文管道测试另见 [测试记录](testing.md)。安装器验证使用隔离目录，没有替用户继续操作微信、取钥或修改真实聊天库。未把本机安装验证写成干净新电脑、真实 GUI 恢复、微信显示或手机迁移验收。
-
-## 从 0.5.5 升级到 0.6.0
-
-关闭 Chat Rescue 后安装新版；任务、密钥、原件和微信记录保留。便携版解压到新目录，整套运行，不混用旧 backend 或只替换 EXE。打开后左下角应显示 0.6.0。确认所选账号与回执后重新核验并生成新预览；不删除旧任务、不编辑旧报告或伪造版本号。新版核对结构与分片分配，未知方向或结构仍拒绝；旧替换预览须重新生成。4.2.x.x 的既有版本准入保留，不代表所有完整版本已实机验收。
+维护时在隔离目录检查包内运行时、空白设置和文件清单。安装、卸载与用户资料保留等各版验证结果以[测试记录](testing.md)为准。仅凭版本检查、合成数据和本机打包结果，无法证明其他电脑上的真实微信显示、媒体播放或手机迁移效果。

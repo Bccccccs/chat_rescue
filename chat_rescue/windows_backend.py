@@ -13,15 +13,15 @@ from . import __main__ as cli
 from .operations import ALL, check_owner, ensure_closed, fresh
 from .runtime import make_private, require_private
 from .workflow import connect, digest, private_json, DirectionMismatch
-from .sync import make_sync_plan, apply_sync_plan, undo_sync_plan
+from .sync import make_sync_plan, apply_sync_plan, undo_sync_plan, replacement_capabilities
 from .replacement import make_replace_plan
-from .windows_capture import app_info, capture
+from .windows_capture import inspect_installation as app_info, capture
 from .vendor.sqlcipher_probe import DB, load_key
 from .cipher import literal
 from .shards import database_rels, receipt_covers, check_paths
 from . import portable_task
 from .vendor.capture_keys import verified as _page_verified
-from .windows_version import is_windows_42_version
+from .windows_version import is_windows_file_version
 
 
 def workspace():
@@ -98,8 +98,8 @@ def normalize_account_directory(value):
     note=''
     if path.name.casefold()=='db_storage':
         root=path
-    elif path.name.casefold()=='message' and path.parent.name.casefold()=='db_storage':
-        root=path.parent;note='已从 message 子目录返回父级 db_storage；仍需检查所有必要库'
+    elif path.name.casefold() in ('message','contact','session') and path.parent.name.casefold()=='db_storage':
+        root=path.parent;note=f'已从 {path.name} 子目录返回父级 db_storage，仍需检查所有必要库'
     elif (path/'db_storage').is_dir():
         root=path/'db_storage';note='已选择该账号目录下唯一的 db_storage；仍需检查所有必要库'
     else:
@@ -107,6 +107,34 @@ def normalize_account_directory(value):
     if root.is_symlink() or root.is_junction():
         raise ValueError('请选择实际 db_storage，不能通过链接规范化账号路径')
     return root.resolve(),note
+
+
+def browse_accounts(value):
+    """Offer explicit choices for a selected storage location, even with just one account."""
+    path = Path(value)
+    if not path.is_absolute() or any(p.is_symlink() or p.is_junction() for p in (path,*path.parents)):
+        raise ValueError('请选择本机微信的实际存储文件夹，不能选择快捷方式或目录联接。')
+    base = path if path.name.casefold() == 'xwechat_files' else path/'xwechat_files'
+    hints = indexed_account_hints()
+    if not base.is_dir():
+        root,_ = normalize_account_directory(path)
+        return account_directory_info(path, hints.get(os.path.normcase(str(root))))
+    if base.is_symlink() or base.is_junction():
+        raise ValueError('请选择实际的微信文件夹。')
+    choices = []
+    for folder in sorted(base.iterdir()):
+        if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+            continue
+        root = folder/'db_storage'
+        if root.is_symlink() or root.is_junction() or not root.is_dir():
+            continue
+        item = account_directory_info(root, hints.get(os.path.normcase(str(root.resolve()))))
+        if item['nickname'] or item['nickname_hints']:
+            item['label'] += ' · ' + folder.name
+        choices.append(item)
+    if not choices:
+        raise ValueError('这里还没有账号记录。请在电脑微信登录对应账号，等聊天导入完成后刷新，或按微信设置核对存储位置。')
+    return {'choices': choices}
 
 
 def indexed_account_hints():
@@ -286,8 +314,8 @@ def reverify_material(selected, include_voice=False):
         raise ValueError('已有回执不是有效的已验证记录，不能复用；请打开微信并登录本次账号后获取新密钥')
     if metadata.get('owner') != selected['owner']:
         raise ValueError('旧回执与所选账号身份不匹配，不能复用；请核对账号目录，或打开微信并登录所选账号后获取新密钥')
-    if not is_windows_42_version(metadata.get('file_version')):
-        raise ValueError('旧回执缺少受支持的完整Windows版本信息；请打开微信并登录本次账号后获取新密钥')
+    if not is_windows_file_version(metadata.get('file_version')):
+        raise ValueError('旧回执没有完整的微信文件版本。请核对是否使用了该账号配套的原始回执。')
     rels = inspection_files(selected['root'], include_voice)
     payload = json.loads(path.read_text(encoding='utf-8-sig'))
     entries = payload.get('keys', payload)
@@ -312,10 +340,10 @@ def reverify_material(selected, include_voice=False):
         try:
             verify_page_hmac(selected['root'],rel,keys[rel])
         except ValueError:
-            raise ValueError('历史密钥未通过本次数据库 HMAC：'+rel+'。请核对所选账号目录；确认目录正确后，先点“打开微信并登录账号”，本人登录该账号后再读取，将重新取钥') from None
+            raise ValueError('历史密钥未通过本次数据库 HMAC：'+rel+'。请核对所选账号目录；确认目录正确后，先点“打开微信登录”，本人登录该账号后再读取，将重新取钥') from None
     if unavailable:
         raise ValueError('历史密钥清单缺少或无法唯一匹配当前库：'+'、'.join(unavailable)+
-                         '。请先点“打开微信并登录账号”，本人登录所选账号后再点读取，将获取当前全部必要库密钥；旧回执和另一账号结果保留')
+                         '。请先点“打开微信登录”，本人登录所选账号后再点读取，将获取当前全部必要库密钥；旧回执和另一账号结果保留')
     return metadata, keys, digest(receipt)
 
 
@@ -398,8 +426,11 @@ def plan_view(directory):
         from .media import windows_options
         caps=manifest.get('capabilities',[])
         windows_options({**manifest,'capabilities':caps[:-2]})
-        if caps[-2:]!=['windows-single-chat-replacement','windows-verified-shard-routing']:
+        if caps[-2:]!=replacement_capabilities(manifest['directions']['A']):
             raise ValueError('媒体替换计划缺少已验证分片能力')
+    if manifest['version']==4 and 'excluded_missing_server_id' in manifest['directions'].get('A', {}):
+        if manifest.get('capabilities')!=replacement_capabilities(manifest['directions']['A']):
+            raise ValueError('预览中的排除条数与版本不符，请重新生成。')
     receipt = directory / 'sync-result.json'
     state = json.loads(receipt.read_text(encoding='utf-8'))['state'] if receipt.exists() else 'ready'
     if (directory / 'sync-started.json').exists() and not receipt.exists():
@@ -412,9 +443,12 @@ def plan_view(directory):
     if confirmed.exists():
         confirmation = json.loads(confirmed.read_text(encoding='utf-8'))
         client_confirmed = confirmation.get('state') == 'user_confirmed' and confirmation.get('plan_hash') == plan_hash and state == 'applied'
+    # File-level hashes stay in the signed-off plan. Large albums must not overflow the UI pipe.
+    directions = {slot:{k:v for k,v in report.items() if k!='assets'}
+                  for slot,report in manifest['directions'].items()}
     return {'plan': str(directory), 'plan_hash': plan_hash, 'client_confirmed': client_confirmed,
             'history_only': portable_task.historical_plan(directory),
-            'accounts': manifest['accounts'], 'directions': manifest['directions'], 'state': state,
+            'accounts': manifest['accounts'], 'directions': directions, 'state': state,
             'mode': manifest.get('mode', 'sync')}
 
 
@@ -452,6 +486,8 @@ def dispatch(request):
         values=[{**view['accounts'][slot],'keys':''} for slot in ('A','B')]
         task=portable_task.update(workspace(),task['id'],accounts=values,plan=view['plan'])
         return {'task':task,'view':view}
+    if action == 'browse-accounts':
+        return browse_accounts(request['root'])
     if action == 'inspect-account-directory':
         root,_=normalize_account_directory(request['root'])
         return account_directory_info(str(request['root']),indexed_account_hints().get(os.path.normcase(str(root))))
@@ -472,9 +508,9 @@ def dispatch(request):
         process = subprocess.Popen([metadata['executable']], cwd=str(Path(metadata['executable']).parent),
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {'slot': slot, 'pids': [process.pid],
-                'instruction': ('请本人登录所选来源账号，必要时从来源账号手机导入与目标账号的聊天；'
-                                '电脑已有完整记录时可直接核对，确认后读取来源账号。')
-                               if slot == 'B' else '请本人登录所选目标账号，再点击“读取目标账号”。来源和目标可按任意顺序读取。'}
+                'instruction': ('请登录提供记录的账号。如果这段聊天只在手机上，请先把它迁移到电脑。'
+                                '确认聊天完整后，点“读取提供方账号”。')
+                               if slot == 'B' else '请登录要恢复的账号，再点“读取误删方账号”。'}
     if action == 'capture':
         if os.environ.get('CHAT_RESCUE_CLIENT_MANIFEST'):
             checked_app(request['executable'])
@@ -537,14 +573,16 @@ def dispatch(request):
         a, b = account(request['a']), account(request['b'])
         if request.get('task_id'):
             task = portable_task.load(workspace(), request['task_id'])
-            old = task.get('history_plan') or task.get('plan')
-            if old and any((Path(old)/name).exists() for name in ('sync-started.json','sync-result.json','undo-result.json')):
-                raise ValueError('此任务已有应用或中断历史，请保留回执并显式新建恢复任务')
+            for old in (task.get('history_plan'),task.get('plan')):
+                if old and any((Path(old)/name).exists() for name in ('sync-started.json','sync-result.json','undo-result.json')):
+                    raise ValueError('此任务已有应用或中断历史。请先查看历史任务的结果，操作中断时保持微信退出。要另做一次恢复，请点左侧“新建恢复任务”。')
         for selected in (a, b):
             require_private(selected['keys'])
         directory = job() / 'sync'
         if request.get('task_id'):
             portable_task.update(workspace(),request['task_id'],plan=str(directory))
+        if request.get('show_progress') is True:
+            media_options['progress'] = lambda stage: print('stage:' + stage, file=sys.stderr, flush=True)
         make_replace_plan(a, b, directory, **media_options)
         return plan_view(directory)
     if action == 'resume':
@@ -557,12 +595,12 @@ def dispatch(request):
             raise ValueError('此任务已有回执或中断标记，不能再次应用')
         if view.get('mode')=='replace-a-from-b' and not view['directions']['A'].get('target_shard_imports'):
             raise ValueError('旧替换计划未验证分片分配，请保留任务并用新版重新生成预览')
-        return apply_sync_plan(view['plan'])
+        return {'state': apply_sync_plan(view['plan'])['state']}
     if action == 'undo':
         view = guarded_plan(request)
         if view['state'] != 'applied' or request.get('confirmed') is not True:
             raise ValueError('只能确认撤回已全部应用的本次任务')
-        return undo_sync_plan(view['plan'])
+        return {'state': undo_sync_plan(view['plan'])['state']}
     if action == 'confirm-client':
         view = guarded_plan(request)
         if view['state'] != 'applied' or request.get('confirmed') is not True:
@@ -608,6 +646,24 @@ def dispatch(request):
     raise ValueError('不支持的 Windows 桌面操作')
 
 
+_PLAN_ERRORS = {
+    'packed sender conflicts with message identity': '来源记录中的发送人和消息标记不一致，无法判断这条消息是谁发的。',
+    'message sender is outside the selected two parties': '有消息的发送人不是所选的两个人，请确认选择的是双方的单聊。',
+    'packed direction metadata missing': '来源记录里有消息缺少收发标记，无法安全还原方向。',
+    'unrecognized packed direction schema': '部分消息的收发标记暂不支持，无法安全还原方向。',
+    'selected conversation has no local messages': '提供记录的电脑微信中没有可导入的消息。请先从该账号的手机导入这段单聊。',
+    'owner/peer must be exact usernames in the contact database': '电脑微信中找不到对应的联系人，请核对双方账号并完成联系人同步。',
+    'source conversation session metadata missing': '来源账号缺少这段会话的信息，请确认这段聊天已完整导入电脑微信。',
+    'a real positive server_id is required; no ID is fabricated': '来源消息编号异常，无法核对真实消息。',
+    'existing resource identity collision': '接收记录的账号里已有同编号的资源，无法确认属于哪条消息。',
+    'voice resource source identity collision': '来源的媒体和消息记录无法对应。',
+    'source resource sender/type conflicts with message': '来源的媒体与消息发送者或消息类型不一致。',
+    'source resource chat identity missing': '来源的媒体缺少会话信息，无法确认属于这段聊天。',
+    'source/target shard participant identity mapping is incomplete or invalid': '部分聊天记录缺少双方的账号信息，请确认电脑微信已同步联系人和聊天。',
+    '附件资源大小匹配多义，不能猜测文件': '同一条消息对应多个同样大小但内容不同的文件，无法确认原件。请核对来源微信中的图片或视频。',
+}
+
+
 def main():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
@@ -623,10 +679,11 @@ def main():
         response = {'ok': False, 'error': '本机界面与数据的字符编码不兼容，请更新桌面程序并保留任务目录；本次操作未完成。'}
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         detail = str(error)
-        if isinstance(error, DirectionMismatch):
-            detail = (f'B→A 候选字段2校验失败：实际值={error.actual}，预期值={error.expected}，'
-                      f'字段编码={error.wire}，类型={error.local_type}，配置={error.profile}。'
-                      '本次未应用；请保留任务，不修改消息字段。')
+        if detail in _PLAN_ERRORS:
+            detail = _PLAN_ERRORS[detail] + ' 已停止，请保留原记录。'
+        elif isinstance(error, DirectionMismatch):
+            detail = (f'有消息的收发方向与双方账号不一致（类型 {error.local_type}）。'
+                      '请核对所选账号和来源聊天。已停止，请保留原记录。')
         elif 'packed direction is not the expected opposite perspective' in detail:
             detail = '消息收发方向与所用方向配置不匹配，本次未应用。请核对密钥旁的同名 .capture.json 回执及旧导出配置；若回执完整，仍需检查消息方向兼容性。请保留任务目录。'
         elif 'Windows 4.2.0.12 currently supports verified text directions only' in detail:

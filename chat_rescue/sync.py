@@ -157,6 +157,11 @@ def apply_sync_plan(output):
                 expected_version = 1 if manifest.get('mode') == 'replace-a-from-b' and manifest['version']==4 else manifest['version']
                 if plan['version'] != expected_version or (directory/'apply-started.json').exists():
                     raise ValueError('单向计划不可应用')
+                excluded = plan.get('report', {}).get('excluded_missing_server_id', 0)
+                if type(excluded) is not int or excluded != direction.get('excluded_missing_server_id', 0):
+                    raise ValueError('来源无编号条数与已核对预览不一致，请重新生成预览')
+                if 'plan_sha256' in direction and digest(directory / 'plan.json') != direction['plan_sha256']:
+                    raise ValueError('预览后恢复计划发生变化，请重新生成预览')
                 if manifest['version']==5 and plan.get('capabilities')!=manifest['capabilities'][:-2]:
                     raise ValueError('协调清单与 A 媒体能力不一致')
                 for rel, value in plan['candidates'].items():
@@ -269,6 +274,15 @@ def undo_sync_plan(output):
             for p in staged:p.unlink(missing_ok=True)
 
 
+def replacement_capabilities(report):
+    missing=report.get('excluded_missing_server_id',0)
+    if type(missing) is not int or missing<0:
+        raise ValueError('来源无编号条数无效，请重新生成预览')
+    # Older clients cannot display the omitted rows in their confirmation dialog.
+    mode='windows-replacement-excluded-local-v1' if missing else 'windows-single-chat-replacement'
+    return [mode,'windows-verified-shard-routing']
+
+
 def sync_options(manifest):
     version=manifest.get('version');caps=manifest.get('capabilities',[])
     if (version in (2,3) and platform.system()=='Windows') or (version==5 and platform.system()!='Windows'):
@@ -276,7 +290,7 @@ def sync_options(manifest):
     windows=None
     if version==5:
         windows=windows_options({**manifest,'capabilities':caps[:-2]})
-        if caps[-2:]!=['windows-single-chat-replacement','windows-verified-shard-routing']:
+        if caps[-2:]!=replacement_capabilities(manifest.get('directions',{}).get('A',{})):
             raise ValueError('Windows 媒体必须使用已验证分片的 B→A 替换')
     voice=windows['include_voice'] if windows else version==2 or (version==3 and CAPABILITY in caps)
     if (version not in (1,2,3,4,5)
@@ -289,9 +303,8 @@ def sync_options(manifest):
     a,b = manifest['accounts']['A'],manifest['accounts']['B']
     if version in (4,5) or manifest.get('mode') == 'replace-a-from-b':
         if (version not in (4,5) or manifest.get('mode') != 'replace-a-from-b'
-                or (version==4 and caps not in (['windows-single-chat-replacement'],
-                                ['windows-single-chat-replacement','windows-verified-shard-routing'])
-                    )
+                or (version==4 and caps!=replacement_capabilities(manifest['directions']['A'])
+                    and (caps!=['windows-single-chat-replacement'] or manifest['directions']['A'].get('excluded_missing_server_id')))
                 or manifest['directions']['B']['plan'] is not None
                 or manifest['directions']['B'].get('added') != 0
                 or not manifest['directions']['A']['plan']):

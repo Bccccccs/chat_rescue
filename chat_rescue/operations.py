@@ -8,7 +8,7 @@ from .workflow import _single_shard, RELS, digest, private_json, prepare_plain_r
 from .cipher import export_database, encrypt_database
 from .voice import MEDIA, CAPABILITY, single_media
 from .runtime import supported_host, ensure_closed, exclusive_lock, make_private
-from .windows_version import is_windows_42_version
+from .windows_version import is_windows_file_version
 from .shards import message_shards, database_rels, mutable_rels, validate_plan_files, check_paths, receipt_covers
 from .media import format_for, windows_options
 
@@ -72,6 +72,14 @@ def plan_sets(plan):
             or set(plan['originals']) != {r+suffix for r in read_set for suffix in ('','-wal','-shm')}):
         raise ValueError('计划原件路径或写入集合不受支持')
     return read_set, write_set
+
+
+def add_attachment_capabilities(capabilities, report):
+    from . import attachments, media
+    if report.get('file_metadata_unavailable'):
+        capabilities.append(media.WINDOWS_FILE_METADATA)
+    if report.get('attachments_payload_bytes',0) > attachments.MAX_TOTAL:
+        capabilities.append(media.WINDOWS_LARGE_ATTACHMENTS)
 
 
 def state(root, include_voice=False):
@@ -173,8 +181,8 @@ def capture_direction_profile(root, keys, *, include_voice=False):
             or Path(value.get('database_root', '')).resolve() != Path(root).resolve()):
         raise ValueError('取钥回执与导出账号目录不匹配')
     check_owner(root, value.get('owner') or 'invalid-owner')
-    if not is_windows_42_version(value.get('file_version')):
-        raise ValueError('Windows 恢复目前仅接受 4.2.x.x 完整版本的取钥回执')
+    if not is_windows_file_version(value.get('file_version')):
+        raise ValueError('回执缺少有效的四段微信文件版本信息，请核对原始回执')
     if value['file_version'] == '4.2.0.13':
         return WINDOWS_PARTICIPANT_PROFILE
     # Preserve the structured profile identifier and per-message validation.
@@ -207,6 +215,8 @@ def make_plan(source, root, keys, owner, output, *, include_voice=False, include
     if state(root, include_voice) != report['originals']:
         raise ValueError('生成计划期间目标库改变')
     version, capabilities = format_for(report['direction_profile'], voice, include_attachments)
+    if version == 5 and include_attachments:
+        add_attachment_capabilities(capabilities, result)
     plan = {'version': version, 'target_root': str(root), 'target_owner': owner,
             'originals': report['originals'], 'candidates': {r: digest(output / 'candidates' / r) for r in writes},
             'report': result}

@@ -92,7 +92,7 @@ class DirectionProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unsupported message direction profile'):
             save_chat(self.source, B, A, self.root / 'bundle2')
 
-    def test_capture_receipt_must_bind_owner_root_and_42_version(self):
+    def test_offline_receipt_requires_owner_root_and_valid_file_version_without_release_range(self):
         root = self.root / B / 'db_storage'; root.parent.mkdir(parents=True); fixture(root, True)
         keys = self.root / 'keys.json'
         self.assertEqual(capture_direction_profile(root, keys), LEGACY_PROFILE)
@@ -100,11 +100,11 @@ class DirectionProfileTests(unittest.TestCase):
         valid = {'state': 'verified', 'verified_required_databases': 4, 'database_root': str(root),
                  'owner': B, 'file_version': '4.2.0.12'}
         for change in ({'owner': A}, {'database_root': str(self.target)}, {'state': 'partial'},
-                       {'verified_required_databases': 3}, {'file_version': '4.1.9.99'},
-                       {'file_version': '4.3.0.12'}, {'file_version': '4.2'}, {'file_version': None}):
+                       {'verified_required_databases': 3}, {'file_version': '65536.0.1.0'},
+                       {'file_version': '4.3.0.12beta'}, {'file_version': '4.2'}, {'file_version': None}):
             receipt.write_text(json.dumps({**valid, **change}), encoding='utf-8')
             with self.assertRaises(ValueError): capture_direction_profile(root, keys)
-        for version in ('4.2.0.12', '4.2.0.99', '4.2.1.0', '4.2.99.123'):
+        for version in ('4.2.0.12', '4.2.0.99', '4.2.1.0', '4.2.99.123', '4.1.9.99', '4.3.0.12', '5.0.1.2'):
             with self.subTest(version=version):
                 receipt.write_text(json.dumps({**valid, 'file_version': version}), encoding='utf-8')
                 self.assertEqual(capture_direction_profile(root, keys), WINDOWS_STRUCTURED_PROFILE)

@@ -303,7 +303,7 @@ def main():
             result = {'workspace': str(fresh(a.output))}
         elif a.command == 'verify-keys': result = verify_keys(a.db_root, a.keys, **voice_options)
         elif a.command == 'inspect-windows-app':
-            from .windows_capture import app_info as windows_app_info
+            from .windows_capture import inspect_installation as windows_app_info
             result = windows_app_info(a.exe)
         elif a.command == 'capture-windows-keys':
             from .windows_capture import capture as windows_capture

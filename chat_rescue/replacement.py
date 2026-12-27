@@ -10,7 +10,7 @@ from .workflow import (connect, write_connect, ident, table_for, digest, private
                        plain_profile, WINDOWS_PROFILES, WINDOWS_PARTICIPANT_PROFILE, save_chat)
 from .shards import database_rels, message_rels, mutable_rels
 from .schema_checks import replacement_schema_check
-from .routing import routing_inventory, routed_restore, CAPABILITY as ROUTING_CAPABILITY
+from .routing import routing_inventory, routed_restore
 from .voice import single_media
 from .media import format_for, check_voice_layout
 
@@ -53,7 +53,10 @@ def replacement_base(exported, output, owner, peer, *, include_voice=False):
     return removed, old[0] if old else ''
 
 
-def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=False):
+def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=False, progress=None):
+    def stage(name):
+        if progress:
+            progress(name)
     if platform.system() != 'Windows':
         raise ValueError('单会话替换预览目前仅提供 Windows 实验版')
     ops.supported_host(); ops.ensure_closed()
@@ -71,6 +74,7 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
     reports, nicknames = {}, {}
     # B is the sole message source. Never validate A as an outgoing bundle.
     for slot in ('B', 'A'):
+        stage('backup_' + slot)
         item = accounts[slot]
         plain = output / (slot + '-plain')
         ops.export_root(item['root'], item['keys'], plain, include_voice=include_voice, include_attachments=include_attachments)
@@ -83,18 +87,11 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
                 raise ValueError('无法核对本次账号身份')
             nicknames[slot] = row[0] or '昵称未设置'
     if include_voice:
-        from .voice import schema
-        from .schema_checks import table_shape
-        layouts=[]
-        for slot in ('A','B'):
-            check_voice_layout(output/(slot+'-plain'))
-            for rel in single_media(output/(slot+'-plain')):
-                with connect(output/(slot+'-plain')/rel) as c:
-                    schema(c)
-                    tables={row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-                    if tables!={'VoiceInfo','Name2Id'}:raise ValueError('Windows 语音库存在未适配表，拒绝猜测关联')
-                    layouts.append([table_shape(c,name) for name in ('VoiceInfo','Name2Id')])
+        target_layouts = check_voice_layout(output/'A-plain')
+        source_layouts = check_voice_layout(output/'B-plain')
+        layouts = [entry['core'] for side in (target_layouts, source_layouts) for entry in side.values()]
         if any(layout != layouts[0] for layout in layouts[1:]):raise ValueError('A/B Windows 语音库字段或索引不同，未生成候选')
+    stage('structure')
     try:
         structure_before=replacement_schema_check(output/'B-plain',output/'A-plain',a['owner'],b['owner'])
     except ValueError as error:
@@ -106,10 +103,13 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
         except (OSError,ValueError,RuntimeError,KeyError,TypeError,sqlite3.Error) as diagnostic_error:
             explanation='；结构报告未生成：'+type(diagnostic_error).__name__
         raise ValueError(str(error)+explanation) from None
+    stage('routing')
     routing=routing_inventory(output/'A-plain',a['owner'],b['owner'])
+    stage('messages')
     source = save_chat(output / 'B-plain', b['owner'], a['owner'], output / 'B-chat',
                        exclude_system_messages=True, participant_identity_layout=True,
-                       include_voice=include_voice,include_attachments=include_attachments)
+                       include_voice=include_voice,include_attachments=include_attachments,progress=progress)
+    stage('candidate')
     from .voice import target_routing
     voice_routing = target_routing(output/'A-plain',b['owner'],allow_unavailable=True) if include_voice else None
     removed, draft = replacement_base(output / 'A-plain', output / 'replacement-base', a['owner'], b['owner'],include_voice=include_voice)
@@ -119,10 +119,14 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
         target_asset_root=Path(a['root']).resolve().parent if include_attachments else None,voice_routing=voice_routing)
     with write_connect(directory / 'recovered-plain/session/session.db') as c:
         c.execute('UPDATE SessionTable SET draft=? WHERE username=?', (draft, b['owner']))
-        if source['excluded_system_messages']:
+        if source['excluded_system_messages'] or source['excluded_missing_server_id']:
             c.execute("UPDATE SessionTable SET summary='' WHERE username=?", (b['owner'],))
-    result.update(mode=MODE, removed=removed, excluded_system_messages=source['excluded_system_messages'])
+    result.update(mode=MODE, removed=removed, excluded_system_messages=source['excluded_system_messages'],
+                  excluded_missing_server_id=source['excluded_missing_server_id'])
+    stage('verify')
     if include_voice:
+        if check_voice_layout(directory/'recovered-plain') != target_layouts:
+            raise ValueError('目标语音库结构或 TimeStamp 在候选中改变，拒绝继续')
         media_targets=single_media(output/'A-plain')
         result['voice_shard_routing'] = {
             'method': ('unavailable-no-existing-media' if not media_targets else 'single-existing-media'
@@ -141,6 +145,8 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
         encrypt_database(directory / 'recovered-plain' / rel, directory / 'candidates' / rel,
                          Path(a['root']) / rel, a['keys'])
     version,caps=format_for(WINDOWS_PARTICIPANT_PROFILE,include_voice,include_attachments)
+    if include_attachments:
+        ops.add_attachment_capabilities(caps, result)
     plan = {'version': version, 'target_root': str(Path(a['root']).resolve()), 'target_owner': a['owner'],
             'originals': reports['A']['originals'], 'candidates': {r: digest(directory / 'candidates' / r)
             for r in writes}, 'report': result}
@@ -160,9 +166,11 @@ def make_replace_plan(a, b, output, *, include_voice=False, include_attachments=
             raise ValueError('预览期间账号库发生变化，请保留任务并重新生成')
     # A new coordinator version makes older desktop builds refuse this destructive
     # mode instead of displaying it as an ordinary additive sync preview.
-    manifest = {'version': 5 if version==5 else 4, 'mode': MODE, 'capabilities': (caps if version==5 else [])+['windows-single-chat-replacement',ROUTING_CAPABILITY], 'accounts': {s: {'owner': v['owner'], 'root': str(Path(v['root']).resolve()),
+    from .sync import replacement_capabilities
+    manifest = {'version': 5 if version==5 else 4, 'mode': MODE, 'capabilities': (caps if version==5 else [])+replacement_capabilities(result), 'accounts': {s: {'owner': v['owner'], 'root': str(Path(v['root']).resolve()),
                 'nickname': nicknames[s]} for s, v in accounts.items()}, 'originals': {s: r['originals'] for s, r in reports.items()},
-                'directions': {'A': {**result, 'state': 'ready', 'plan': str(directory)},
+                'directions': {'A': {**result, 'state': 'ready', 'plan': str(directory),
+                                     'plan_sha256': digest(directory / 'plan.json')},
                                'B': {'added': 0, 'skipped': 0, 'state': 'source_only', 'plan': None}}}
     if include_attachments:
         from . import attachments as att

@@ -259,7 +259,7 @@ def read_entries(bundle, data):
             if total > MAX_TOTAL or path.stat().st_size != size:
                 raise ValueError('语音文件大小校验失败')
             with path.open('rb') as f:
-                audio = f.read(MAX_AUDIO + 1)
+                audio = f.read(size + 1)
             if len(audio) != size or audio_check(audio) != descriptor['sha256']:
                 raise ValueError('语音文件哈希校验失败')
             if not extended and (not audio.startswith(HEADER) or len(audio)<=len(HEADER)):
